@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -35,6 +36,8 @@ type API struct {
 	agents   map[string]*client.Agent
 	apps     map[string]*client.App
 	edge     map[string]client.EdgeRules
+	custom   map[string][]client.CustomRule
+	ifMatch  string
 	idps     map[string]*idp
 	domains  map[string]*client.Domain
 	tokens   map[string]*client.ServiceToken
@@ -43,11 +46,15 @@ type API struct {
 	alerts   alerts
 	// AlertsBlocked makes the workspace's plan refuse new alert channels, like the Free plan.
 	AlertsBlocked bool
-	requests      []string
+	// CustomRulesBlocked makes the plan refuse custom rules (only an empty list is accepted), like Starter.
+	CustomRulesBlocked bool
+	requests           []string
 }
 
 type alerts struct {
 	webhook, ntfy, secret *string
+	// errorsOff and silentOff are the traffic alert kinds turned off (both default on).
+	errorsOff, silentOff bool
 }
 
 type idp struct {
@@ -65,7 +72,7 @@ func New(adminToken, viewerToken string) *API {
 	return &API{
 		AdminToken: adminToken, ViewerToken: viewerToken, AppDomain: "acme.codigate.app",
 		agents: map[string]*client.Agent{}, apps: map[string]*client.App{}, edge: map[string]client.EdgeRules{},
-		idps: map[string]*idp{}, domains: map[string]*client.Domain{}, tokens: map[string]*client.ServiceToken{},
+		custom: map[string][]client.CustomRule{}, idps: map[string]*idp{}, domains: map[string]*client.Domain{}, tokens: map[string]*client.ServiceToken{},
 		logs: map[string]*logDest{}, branding: client.Branding{Allowed: true},
 	}
 }
@@ -96,10 +103,22 @@ func (a *API) Remove(id string) {
 	delete(a.agents, id)
 	delete(a.apps, id)
 	delete(a.edge, id)
+	delete(a.custom, id)
 	delete(a.idps, id)
 	delete(a.domains, id)
 	delete(a.tokens, id)
 	delete(a.logs, id)
+}
+
+// EdgeRulesFor returns the stored edge rules of every app, as the API keeps them.
+func (a *API) EdgeRulesFor() []client.EdgeRules {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]client.EdgeRules, 0, len(a.edge))
+	for _, r := range a.edge {
+		out = append(out, r)
+	}
+	return out
 }
 
 // ClearEdgeRules resets an app's edge rules behind Terraform's back.
@@ -158,6 +177,7 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.requests = append(a.requests, r.Method+" "+r.URL.Path)
+	a.ifMatch = r.Header.Get("If-Match")
 	w.Header().Set("Content-Type", "application/json")
 	auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	switch {
@@ -209,7 +229,9 @@ func (a *API) route(method string, seg []string, b map[string]any) (int, any, *a
 	case 1:
 		switch key {
 		case "GET workspace":
-			return 200, map[string]any{"id": "ws_fake", "name": "Acme", "slug": "acme", "app_domain": a.AppDomain, "plan": "business", "suspended": false}, nil
+			return 200, map[string]any{"id": "ws_fake", "name": "Acme", "slug": "acme", "app_domain": a.AppDomain, "plan": "business", "suspended": false,
+				"packages": map[string]any{"apps": 1, "agents": 0, "domains": 2},
+				"limits":   map[string]any{"agents": 10, "apps": 25, "members": 25, "domains": 20, "traffic_gb": 250}}, nil
 		case "GET agents":
 			return 200, data(sorted(a.agents, func(x *client.Agent) string { return x.Name })), nil
 		case "POST agents":
@@ -377,6 +399,14 @@ func (a *API) route(method string, seg []string, b map[string]any) (int, any, *a
 				a.edge[id] = rules
 			}
 			return 200, data(a.edgeView(id)), nil
+		case "GET apps/custom-rules", "PUT apps/custom-rules":
+			if _, ok := a.apps[id]; !ok {
+				return 0, nil, notFound()
+			}
+			if method == "PUT" {
+				return a.setCustomRules(id, b)
+			}
+			return 200, data(a.customView(id)), nil
 		case "POST domains/verify":
 			d, ok := a.domains[id]
 			if !ok {
@@ -487,8 +517,44 @@ func (a *API) hostnameTaken(h, except string) bool {
 		if x.Hostname == h && x.ID != except {
 			return true
 		}
+		if x.ID != except && slices.Contains(x.RedirectHostnames, h) {
+			return true
+		}
 	}
 	return false
+}
+
+// redirects checks redirect_hostnames like the API (P3-23): at most 10, valid, covered by a verified
+// domain, not the app's own hostname and not used by another app.
+func (a *API) redirects(b map[string]any, appID, main string) ([]string, *apiError) {
+	v, ok := b["redirect_hostnames"]
+	if !ok || v == nil {
+		return nil, nil
+	}
+	if _, isList := v.([]any); !isList {
+		return nil, invalid("redirect_hostnames", "The redirect hostnames field must be an array.")
+	}
+	raw := strs(b, "redirect_hostnames")
+	for i := range raw {
+		raw[i] = client.NormalizeHostname(raw[i])
+	}
+	out := uniqueSorted(raw)
+	if len(out) > 10 {
+		return nil, invalid("redirect_hostnames", "At most 10 redirect hostnames per app.")
+	}
+	for _, h := range out {
+		switch {
+		case !strings.Contains(h, "."):
+			return nil, invalid("redirect_hostnames", `"`+h+`" is not a valid hostname.`)
+		case h == main:
+			return nil, invalid("redirect_hostnames", h+" is the app's own hostname.")
+		case !a.verifiedDomainCovers(h):
+			return nil, invalid("redirect_hostnames", "Verify a domain that covers "+h+" first: a redirect hostname must be on one of your own domains.")
+		case a.hostnameTaken(h, appID):
+			return nil, invalid("redirect_hostnames", h+" is already in use by another app. Delete that app or remove the name there first.")
+		}
+	}
+	return out, nil
 }
 
 func (a *API) createApp(b map[string]any) (int, any, *apiError) {
@@ -510,8 +576,15 @@ func (a *API) createApp(b map[string]any) (int, any, *apiError) {
 	if _, ok := a.agents[agentID]; !ok {
 		return 0, nil, invalid("agent_id", "Unknown agent.")
 	}
+	redirects, e := a.redirects(b, "", h)
+	if e != nil {
+		return 0, nil, e
+	}
+	if redirects == nil {
+		redirects = []string{}
+	}
 	x := &client.App{ID: a.nextID("app_"), Name: name, Hostname: h, AgentID: &agentID, Access: "protected",
-		ServiceTokens: []string{}, BypassPaths: []string{}, Enabled: true, CreatedAt: ptr(stamp())}
+		ServiceTokens: []string{}, BypassPaths: []string{}, RedirectHostnames: redirects, Enabled: true, CreatedAt: ptr(stamp())}
 	a.apps[x.ID] = x
 	a.refreshApp(x)
 	return 201, data(x), nil
@@ -544,6 +617,20 @@ func (a *API) updateApp(x *client.App, b map[string]any) (int, any, *apiError) {
 			return 0, nil, invalid("agent_id", "Unknown agent.")
 		}
 		x.AgentID = &id
+	}
+	if v, ok := b["alerts_muted"]; ok {
+		muted, isBool := v.(bool)
+		if !isBool {
+			return 0, nil, invalid("alerts_muted", "The alerts muted field must be true or false.")
+		}
+		x.AlertsMuted = muted
+	}
+	redirects, e := a.redirects(b, x.ID, x.Hostname)
+	if e != nil {
+		return 0, nil, e
+	}
+	if redirects != nil {
+		x.RedirectHostnames = redirects
 	}
 	a.refreshApp(x)
 	return 200, data(x), nil
@@ -679,6 +766,9 @@ func (a *API) edgeView(appID string) client.EdgeRulesView {
 		c := *r.Challenge
 		c.SkipPaths = []string{}
 		r.Challenge = &c
+	}
+	if r.ManagedRules == "" {
+		r.ManagedRules = "on"
 	}
 	return client.EdgeRulesView{AppID: appID, Rules: r, AdvancedAllowed: true, Inactive: []string{}}
 }
@@ -964,7 +1054,8 @@ func (a *API) brandingRoute(method string, b map[string]any) (int, any, *apiErro
 }
 
 func (a *API) alertsView(secret *string) client.Alerts {
-	return client.Alerts{Allowed: !a.AlertsBlocked, WebhookURL: a.alerts.webhook, HasSecret: a.alerts.secret != nil, NtfyURL: a.alerts.ntfy, SigningSecret: secret}
+	return client.Alerts{Allowed: !a.AlertsBlocked, WebhookURL: a.alerts.webhook, HasSecret: a.alerts.secret != nil, NtfyURL: a.alerts.ntfy, SigningSecret: secret,
+		TrafficErrors: !a.alerts.errorsOff, TrafficSilent: !a.alerts.silentOff}
 }
 
 // alertsRoute mirrors SetAlertChannels: both URLs must be present, "" or null clears a channel,
@@ -996,6 +1087,16 @@ func (a *API) alertsRoute(method string, b map[string]any) (int, any, *apiError)
 		}
 		urls[f] = &s
 	}
+	kinds := map[string]*bool{}
+	for _, f := range []string{"traffic_errors", "traffic_silent"} {
+		if v, ok := b[f]; ok {
+			on, isBool := v.(bool)
+			if !isBool {
+				return 0, nil, invalid(f, "The "+f+" field must be true or false.")
+			}
+			kinds[f] = &on
+		}
+	}
 	wh, nt := urls["webhook_url"], urls["ntfy_url"]
 	same := func(x, y *string) bool { return (x == nil && y == nil) || (x != nil && y != nil && *x == *y) }
 	adding := (wh != nil && !same(wh, a.alerts.webhook)) || (nt != nil && !same(nt, a.alerts.ntfy))
@@ -1004,6 +1105,12 @@ func (a *API) alertsRoute(method string, b map[string]any) (int, any, *apiError)
 	}
 	var secret *string
 	a.alerts.webhook, a.alerts.ntfy = wh, nt
+	if on := kinds["traffic_errors"]; on != nil {
+		a.alerts.errorsOff = !*on
+	}
+	if on := kinds["traffic_silent"]; on != nil {
+		a.alerts.silentOff = !*on
+	}
 	if wh == nil {
 		a.alerts.secret = nil
 	} else if a.alerts.secret == nil {
@@ -1019,6 +1126,17 @@ var authHeaderRe = regexp.MustCompile(`^[A-Za-z0-9-]+:[ \t]*\S[^\r\n]*$`)
 // the provider shapes itself: challenge.skip_paths and the WAF rule lists. Like the API, empty
 // lists are stored as absent.
 func normalizeEdgeRules(r *client.EdgeRules) *apiError {
+	if b := r.Ban; b != nil && b.AfterWAFBlocks == nil {
+		n := b.AfterRateLimits
+		b.AfterWAFBlocks = &n
+	}
+	switch r.ManagedRules {
+	case "", "on":
+		r.ManagedRules = ""
+	case "off":
+	default:
+		return invalid("managed_rules", "Managed rules must be on or off.")
+	}
 	if c := r.Challenge; c != nil {
 		if c.Mode == "off" {
 			r.Challenge = nil
@@ -1081,7 +1199,7 @@ func normalizeEdgeRules(r *client.EdgeRules) *apiError {
 			order = append(order, p)
 		}
 		for _, n := range e.Rules {
-			if n < client.MinWafAttackRule || n > client.MaxWafAttackRule {
+			if (n < client.MinWafAttackRule || n > client.MaxWafAttackRule) && (n < client.MinManagedRule || n > client.MaxManagedRule) {
 				return invalid("waf.path_exclusions", fmt.Sprintf("%d is not an attack rule id.", n))
 			}
 			byPath[p][n] = true
@@ -1114,4 +1232,118 @@ func (a *API) Alerts() client.Alerts {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.alertsView(nil)
+}
+
+// AppByHostname returns a copy of the app with this hostname.
+func (a *API) AppByHostname(h string) (client.App, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, x := range a.apps {
+		if x.Hostname == h {
+			return *x, true
+		}
+	}
+	return client.App{}, false
+}
+
+// SetCustomRulesOutside replaces an app's custom rules behind Terraform's back, as the dashboard would.
+func (a *API) SetCustomRulesOutside(appID string, rules []client.CustomRule) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.custom[appID] = rules
+}
+
+// CustomRulesFor returns the stored custom rules of an app.
+func (a *API) CustomRulesFor(appID string) []client.CustomRule {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.custom[appID]
+}
+
+func (a *API) customView(appID string) client.CustomRulesView {
+	rules := a.custom[appID]
+	if rules == nil {
+		rules = []client.CustomRule{}
+	}
+	raw, _ := json.Marshal(rules)
+	return client.CustomRulesView{
+		AppID: appID, Rules: rules, Allowed: !a.CustomRulesBlocked, Inactive: a.CustomRulesBlocked && len(rules) > 0,
+		PathRules: int64(len(a.edge[appID].Paths)), MaxRules: client.MaxCustomRules, ETag: fmt.Sprintf(`"%x"`, sha256.Sum256(raw)),
+	}
+}
+
+// setCustomRules mirrors the API's normalisation where Terraform could see it: ids, uppercase methods
+// and countries, AS prefixes, a dropped ignore_case on paths, skip parts and empty value lists.
+func (a *API) setCustomRules(appID string, b map[string]any) (int, any, *apiError) {
+	if a.ifMatch != "" && a.ifMatch != a.customView(appID).ETag {
+		return 0, nil, &apiError{status: 412, msg: "The custom rules changed since you read them. Read them again and retry."}
+	}
+	var in struct {
+		Rules []client.CustomRule `json:"rules"`
+	}
+	raw, _ := json.Marshal(b)
+	if err := json.Unmarshal(raw, &in); err != nil || in.Rules == nil {
+		return 0, nil, invalid("rules", "Custom rules must be a list.")
+	}
+	if len(in.Rules) > 0 && a.CustomRulesBlocked {
+		return 0, nil, invalid("rules", "Custom rules are part of the Business and Team plans.")
+	}
+	if len(in.Rules) > client.MaxCustomRules {
+		return 0, nil, invalid("rules", "At most 50 custom rules per app.")
+	}
+	seen := map[string]bool{}
+	for i := range in.Rules {
+		r := &in.Rules[i]
+		key := fmt.Sprintf("rules.%d", i)
+		if r.ID == "" {
+			r.ID = a.nextID("cr_fake")
+		}
+		if seen[r.ID] {
+			return 0, nil, invalid(key, "Rule id "+r.ID+" is used twice.")
+		}
+		seen[r.ID] = true
+		r.Name = strings.TrimSpace(r.Name)
+		r.EdgeError = nil
+		if r.Action != "rate_limit" {
+			r.RateLimit = nil
+		}
+		if r.Action != "skip" {
+			r.Skip = nil
+		} else if r.Skip == nil || (!r.Skip.Remaining && !r.Skip.RateLimit && !r.Skip.Challenge && !r.Skip.Waf && len(r.Skip.WafRules) == 0) {
+			return 0, nil, invalid(key, "A skip rule must leave something out.")
+		} else if r.Skip.WafRules == nil {
+			r.Skip.WafRules = []int64{}
+		}
+		if len(r.Groups) == 0 {
+			return 0, nil, invalid(key, "1 to 5 condition groups.")
+		}
+		for _, g := range r.Groups {
+			for j := range g {
+				c := &g[j]
+				ops, ok := client.CustomRuleFieldOps[c.Field]
+				if !ok || !slices.Contains(ops, c.Op) {
+					return 0, nil, invalid(key, "Unknown field or operator.")
+				}
+				if c.Values == nil {
+					c.Values = []string{}
+				}
+				for k, v := range c.Values {
+					switch c.Field {
+					case "method", "country":
+						c.Values[k] = strings.ToUpper(strings.TrimSpace(v))
+					case "asn":
+						c.Values[k] = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(v), "AS"), "as")
+					}
+				}
+				if c.Field == "path" {
+					c.IgnoreCase = false
+				}
+				if c.Name != nil && *c.Name == "" {
+					c.Name = nil
+				}
+			}
+		}
+	}
+	a.custom[appID] = in.Rules
+	return 200, data(a.customView(appID)), nil
 }

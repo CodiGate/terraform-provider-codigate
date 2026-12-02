@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
@@ -33,6 +34,8 @@ type pathRuleModel struct {
 type banModel struct {
 	AfterRateLimits   types.Int64 `tfsdk:"after_rate_limits"`
 	AfterFailedLogins types.Int64 `tfsdk:"after_failed_logins"`
+	AfterWAFBlocks    types.Int64 `tfsdk:"after_waf_blocks"`
+	AfterNotFound     types.Int64 `tfsdk:"after_not_found"`
 	WindowSeconds     types.Int64 `tfsdk:"window_seconds"`
 	DurationSeconds   types.Int64 `tfsdk:"duration_seconds"`
 }
@@ -68,6 +71,7 @@ type edgeRulesModel struct {
 	Ban                *banModel       `tfsdk:"ban"`
 	Challenge          *challengeModel `tfsdk:"challenge"`
 	Waf                *wafModel       `tfsdk:"waf"`
+	ManagedRules       types.Bool      `tfsdk:"managed_rules"`
 	AdvancedAllowed    types.Bool      `tfsdk:"advanced_allowed"`
 	Inactive           types.List      `tfsdk:"inactive"`
 }
@@ -116,7 +120,7 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 			},
 			"path_rules": schema.ListNestedAttribute{
 				Optional:    true,
-				Description: "Per-path actions, checked in order (at most 50).",
+				Description: "Per-path actions, checked in order (at most 50, together with codigate_app_custom_rules). They run before the firewall rules of codigate_app_custom_rules.",
 				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 					"path": schema.StringAttribute{
 						Required: true, Description: "Path prefix, lowercase, starting with / (not / itself).",
@@ -139,7 +143,7 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 			},
 			"ban": schema.SingleNestedAttribute{
 				Optional:    true,
-				Description: "Ban an IP address for a while after repeated rate limits or failed sign-ins. Paid plans.",
+				Description: "Ban an IP address for a while once one trigger reaches its number within the window: rate limits, failed sign-ins, firewall blocks or 404s. Each trigger counts on its own. Paid plans.",
 				Attributes: map[string]schema.Attribute{
 					"after_rate_limits": schema.Int64Attribute{
 						Optional: true, Computed: true, Default: int64default.StaticInt64(0),
@@ -148,6 +152,14 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 					"after_failed_logins": schema.Int64Attribute{
 						Optional: true, Computed: true, Default: int64default.StaticInt64(0),
 						Description: "Ban after this many failed sign-ins within the window (0 = off).",
+					},
+					"after_waf_blocks": schema.Int64Attribute{
+						Optional: true, Computed: true,
+						Description: "Ban after this many requests the firewall (WAF) blocked within the window (0 = off). Left out, it takes the value of after_rate_limits, which is how firewall blocks counted before they had their own trigger.",
+					},
+					"after_not_found": schema.Int64Attribute{
+						Optional: true, Computed: true, Default: int64default.StaticInt64(0),
+						Description: "Ban after this many 404 answers within the window (0 = off), typical for scanners. Visitors and service tokens that signed in through Codigate never count.",
 					},
 					"window_seconds":   schema.Int64Attribute{Required: true, Description: "Counting window in seconds (1-3600)."},
 					"duration_seconds": schema.Int64Attribute{Required: true, Description: "Ban length in seconds (1-86400)."},
@@ -193,7 +205,7 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 					},
 					"exclusions": schema.SetAttribute{
 						ElementType: types.Int64Type, Optional: true,
-						Description: "CRS rule ids to skip on the whole app, for example 942100 (at most 100).",
+						Description: "CRS or managed rule ids to skip on the whole app, for example 942100 or 1000001 (at most 100).",
 						Validators: []validator.Set{
 							int64SetRange{min: 1, max: client.MaxWafRuleID},
 							setSize{0, client.MaxWafExclusions},
@@ -201,7 +213,7 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 					},
 					"path_exclusions": schema.ListNestedAttribute{
 						Optional: true,
-						Description: "CRS attack rules to skip only under a path prefix, for example rule 942100 under /api/search " +
+						Description: "CRS attack rules or managed rules to skip only under a path prefix, for example rule 942100 under /api/search " +
 							"(at most 50 paths, each path once).",
 						Validators: []validator.List{listSize{client.MaxWafPathExclusions}},
 						NestedObject: schema.NestedAttributeObject{
@@ -212,9 +224,10 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 								},
 								"rules": schema.SetAttribute{
 									ElementType: types.Int64Type, Required: true,
-									Description: "CRS attack rule ids (910000-948999) to skip under the path, 1 to 20.",
+									Description: "CRS attack rule ids (910000-948999) or managed rule ids (1000000-1099999) to skip under the path, 1 to 20.",
 									Validators: []validator.Set{
-										int64SetRange{min: client.MinWafAttackRule, max: client.MaxWafAttackRule, hint: " (a CRS attack rule such as 942100)"},
+										int64SetRange{min: client.MinWafAttackRule, max: client.MaxWafAttackRule, hint: " (a CRS attack rule such as 942100, or a managed rule)",
+											alsoMin: client.MinManagedRule, alsoMax: client.MaxManagedRule},
 										setSize{1, client.MaxWafPathRules},
 									},
 								},
@@ -222,6 +235,12 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 						},
 					},
 				},
+			},
+			"managed_rules": schema.BoolAttribute{
+				Optional: true, Computed: true, Default: booldefault.StaticBool(true),
+				Description: "Managed rules Codigate publishes for actively exploited vulnerabilities, on every plan (default true). " +
+					"With the WAF on they follow its mode; without it, a public app still gets the emergency rules, which block. " +
+					"false opts the app out of both. Needs a control plane with managed rules (P3-24).",
 			},
 			"advanced_allowed": schema.BoolAttribute{
 				Computed:    true,
@@ -241,9 +260,15 @@ func (r *edgeRulesResource) ValidateConfig(ctx context.Context, req resource.Val
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if b := cfg.Ban; b != nil && b.AfterRateLimits.ValueInt64() == 0 && b.AfterFailedLogins.ValueInt64() == 0 &&
-		!b.AfterRateLimits.IsUnknown() && !b.AfterFailedLogins.IsUnknown() {
-		resp.Diagnostics.AddAttributeError(path.Root("ban"), "Ban never triggers", "Set after_rate_limits or after_failed_logins above 0, or leave ban out.")
+	if b := cfg.Ban; b != nil && banNeverTriggers(b) {
+		resp.Diagnostics.AddAttributeError(path.Root("ban"), "Ban never triggers", "Set after_rate_limits, after_failed_logins, after_waf_blocks or after_not_found above 0, or leave ban out.")
+	}
+	if b := cfg.Ban; b != nil {
+		for name, v := range map[string]types.Int64{"after_rate_limits": b.AfterRateLimits, "after_failed_logins": b.AfterFailedLogins, "after_waf_blocks": b.AfterWAFBlocks, "after_not_found": b.AfterNotFound} {
+			if !v.IsNull() && !v.IsUnknown() && (v.ValueInt64() < 0 || v.ValueInt64() > 1000) {
+				resp.Diagnostics.AddAttributeError(path.Root("ban").AtName(name), "Out of range", name+" must be 0-1000.")
+			}
+		}
 	}
 	if c := cfg.Challenge; c != nil && !c.Mode.IsUnknown() {
 		if c.Mode.ValueString() == "auto" && c.AutoPerMinute.IsNull() {
@@ -295,7 +320,12 @@ func (m *edgeRulesModel) rules(ctx context.Context, diags *diag.Diagnostics) cli
 	if b := m.Ban; b != nil {
 		out.Ban = &client.Ban{
 			AfterRateLimits: b.AfterRateLimits.ValueInt64(), AfterFailedLogins: b.AfterFailedLogins.ValueInt64(),
+			AfterNotFound: b.AfterNotFound.ValueInt64(),
 			WindowSeconds: b.WindowSeconds.ValueInt64(), DurationSeconds: b.DurationSeconds.ValueInt64(),
+		}
+		if !b.AfterWAFBlocks.IsNull() && !b.AfterWAFBlocks.IsUnknown() {
+			n := b.AfterWAFBlocks.ValueInt64()
+			out.Ban.AfterWAFBlocks = &n
 		}
 	}
 	if c := m.Challenge; c != nil {
@@ -316,6 +346,10 @@ func (m *edgeRulesModel) rules(ctx context.Context, diags *diag.Diagnostics) cli
 			diags.Append(e.Rules.ElementsAs(ctx, &x.Rules, false)...)
 			out.Waf.PathExclusions = append(out.Waf.PathExclusions, x)
 		}
+	}
+	out.ManagedRules = "on"
+	if !m.ManagedRules.IsNull() && !m.ManagedRules.IsUnknown() && !m.ManagedRules.ValueBool() {
+		out.ManagedRules = "off"
 	}
 	return out
 }
@@ -342,8 +376,13 @@ func (m *edgeRulesModel) fill(v *client.EdgeRulesView) {
 	}
 	m.Ban = nil
 	if b := r.Ban; b != nil {
+		waf := b.AfterRateLimits // a control plane from before the trigger counts WAF blocks as rate limits
+		if b.AfterWAFBlocks != nil {
+			waf = *b.AfterWAFBlocks
+		}
 		m.Ban = &banModel{
 			AfterRateLimits: types.Int64Value(b.AfterRateLimits), AfterFailedLogins: types.Int64Value(b.AfterFailedLogins),
+			AfterWAFBlocks: types.Int64Value(waf), AfterNotFound: types.Int64Value(b.AfterNotFound),
 			WindowSeconds: types.Int64Value(b.WindowSeconds), DurationSeconds: types.Int64Value(b.DurationSeconds),
 		}
 	}
@@ -379,6 +418,7 @@ func (m *edgeRulesModel) fill(v *client.EdgeRulesView) {
 			}
 		}
 	}
+	m.ManagedRules = types.BoolValue(r.ManagedRules != "off")
 	m.AdvancedAllowed = types.BoolValue(v.AdvancedAllowed)
 	m.Inactive = stringList(nonEmpty(v.Inactive))
 }
@@ -461,4 +501,15 @@ func (r *edgeRulesResource) ImportState(ctx context.Context, req resource.Import
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), id)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("app_id"), id)...)
+}
+
+// banNeverTriggers reports a ban whose every trigger is known to be 0. A missing after_waf_blocks
+// follows after_rate_limits.
+func banNeverTriggers(b *banModel) bool {
+	zero := func(v types.Int64) bool { return !v.IsUnknown() && v.ValueInt64() == 0 }
+	waf := b.AfterWAFBlocks
+	if waf.IsNull() {
+		waf = b.AfterRateLimits
+	}
+	return zero(b.AfterRateLimits) && zero(b.AfterFailedLogins) && zero(b.AfterNotFound) && zero(waf)
 }

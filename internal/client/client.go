@@ -71,8 +71,19 @@ func IsValidation(err error) bool {
 	return errors.As(err, &e) && e.Status == http.StatusUnprocessableEntity
 }
 
+// IsPreconditionFailed reports whether err is a 412 from the API (a stale If-Match).
+func IsPreconditionFailed(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Status == http.StatusPreconditionFailed
+}
+
 // Do sends body as JSON (when not nil) and decodes the response into out (when not nil).
 func (c *Client) Do(ctx context.Context, method, path string, body, out any) error {
+	return c.DoWith(ctx, method, path, nil, body, out)
+}
+
+// DoWith is Do with extra request headers.
+func (c *Client) DoWith(ctx context.Context, method, path string, headers map[string]string, body, out any) error {
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -92,6 +103,9 @@ func (c *Client) Do(ctx context.Context, method, path string, body, out any) err
 	}
 	if c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -151,6 +165,25 @@ type Workspace struct {
 	AppDomain string `json:"app_domain"`
 	Plan      string `json:"plan"`
 	Suspended bool   `json:"suspended"`
+	// Packages and Limits are nil on control planes from before add-on packages.
+	Packages *WorkspacePackages `json:"packages"`
+	Limits   *WorkspaceLimits   `json:"limits"`
+}
+
+// WorkspacePackages is the number of add-on packages per type (Business and Team).
+type WorkspacePackages struct {
+	Apps    int64 `json:"apps"`
+	Agents  int64 `json:"agents"`
+	Domains int64 `json:"domains"`
+}
+
+// WorkspaceLimits is what the plan and its packages allow; nil means unlimited.
+type WorkspaceLimits struct {
+	Agents    *int64 `json:"agents"`
+	Apps      *int64 `json:"apps"`
+	Members   *int64 `json:"members"`
+	Domains   *int64 `json:"domains"`
+	TrafficGB *int64 `json:"traffic_gb"`
 }
 
 func (c *Client) Workspace(ctx context.Context) (*Workspace, error) {
@@ -220,20 +253,23 @@ type Policy struct {
 }
 
 type App struct {
-	ID             string   `json:"id"`
-	Name           string   `json:"name"`
-	Hostname       string   `json:"hostname"`
-	AgentID        *string  `json:"agent_id"`
-	Access         string   `json:"access"`
-	IdpID          *string  `json:"idp_id"`
-	Policy         *Policy  `json:"policy"`
-	ServiceTokens  []string `json:"service_tokens"`
-	BypassPaths    []string `json:"bypass_paths"`
-	Enabled        bool     `json:"enabled"`
-	Live           bool     `json:"live"`
-	NotLiveReason  *string  `json:"not_live_reason"`
-	AgentConnected bool     `json:"agent_connected"`
-	CreatedAt      *string  `json:"created_at"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Hostname      string   `json:"hostname"`
+	AgentID       *string  `json:"agent_id"`
+	Access        string   `json:"access"`
+	IdpID         *string  `json:"idp_id"`
+	Policy        *Policy  `json:"policy"`
+	ServiceTokens []string `json:"service_tokens"`
+	BypassPaths   []string `json:"bypass_paths"`
+	// RedirectHostnames are extra names the edge redirects to Hostname (P3-23).
+	RedirectHostnames []string `json:"redirect_hostnames"`
+	Enabled           bool     `json:"enabled"`
+	Live              bool     `json:"live"`
+	NotLiveReason     *string  `json:"not_live_reason"`
+	AgentConnected    bool     `json:"agent_connected"`
+	AlertsMuted       bool     `json:"alerts_muted"`
+	CreatedAt         *string  `json:"created_at"`
 }
 
 // AppAccess is the body of PUT /apps/{id}/access.
@@ -277,8 +313,12 @@ func (c *Client) AppByHostname(ctx context.Context, hostname string) (*App, erro
 	return nil, &Error{Status: http.StatusNotFound, Message: "No app with hostname " + want + "."}
 }
 
-func (c *Client) CreateApp(ctx context.Context, name, hostname, agentID string) (*App, error) {
-	return send[App](ctx, c, http.MethodPost, "/apps", map[string]any{"name": name, "hostname": hostname, "agent_id": agentID})
+func (c *Client) CreateApp(ctx context.Context, name, hostname, agentID string, redirects []string) (*App, error) {
+	body := map[string]any{"name": name, "hostname": hostname, "agent_id": agentID}
+	if len(redirects) > 0 {
+		body["redirect_hostnames"] = redirects
+	}
+	return send[App](ctx, c, http.MethodPost, "/apps", body)
 }
 
 func (c *Client) UpdateApp(ctx context.Context, id string, changes map[string]any) (*App, error) {
@@ -309,8 +349,11 @@ type RateLimit struct {
 type Ban struct {
 	AfterRateLimits   int64 `json:"after_rate_limits"`
 	AfterFailedLogins int64 `json:"after_failed_logins"`
-	WindowSeconds     int64 `json:"window_seconds"`
-	DurationSeconds   int64 `json:"duration_seconds"`
+	// AfterWAFBlocks nil: the API copies after_rate_limits, as before it had its own trigger.
+	AfterWAFBlocks  *int64 `json:"after_waf_blocks,omitempty"`
+	AfterNotFound   int64  `json:"after_not_found"`
+	WindowSeconds   int64  `json:"window_seconds"`
+	DurationSeconds int64  `json:"duration_seconds"`
 }
 
 type Challenge struct {
@@ -337,11 +380,13 @@ type Waf struct {
 // Limits of the edge rules API (control-plane EdgeRules).
 const (
 	MaxWafExclusions     = 100
-	MaxWafRuleID         = 999999
+	MaxWafRuleID         = 1099999 // CRS ids and managed rules
 	MaxWafPathExclusions = 50
 	MaxWafPathRules      = 20
 	MinWafAttackRule     = 910000
 	MaxWafAttackRule     = 948999
+	MinManagedRule       = 1000000
+	MaxManagedRule       = 1099999
 	MaxChallengeSkipPath = 50
 )
 
@@ -378,6 +423,8 @@ type EdgeRules struct {
 	Ban            *Ban       `json:"ban"`
 	Challenge      *Challenge `json:"challenge"`
 	Waf            *Waf       `json:"waf"`
+	// ManagedRules is "on" or "off" (P3-24); an API without managed rules leaves it empty.
+	ManagedRules string `json:"managed_rules,omitempty"`
 }
 
 type EdgeRulesView struct {
@@ -394,6 +441,87 @@ func (c *Client) EdgeRules(ctx context.Context, appID string) (*EdgeRulesView, e
 // SetEdgeRules replaces all edge rules of the app; a part left out is cleared.
 func (c *Client) SetEdgeRules(ctx context.Context, appID string, rules EdgeRules) (*EdgeRulesView, error) {
 	return send[EdgeRulesView](ctx, c, http.MethodPut, p("/apps/%s/edge-rules", appID), rules)
+}
+
+// Custom rules (firewall rules) of one app, ADR 0043 §2.
+const (
+	MaxCustomRules       = 50
+	MaxCustomGroups      = 5
+	MaxCustomConditions  = 10
+	MaxCustomValues      = 50
+	MaxCustomSkipWafRule = 20
+)
+
+// CustomRuleFieldOps lists the operators each condition field takes, as in the API and the edge.
+var CustomRuleFieldOps = map[string][]string{
+	"method":      {"equals", "in"},
+	"path":        {"equals", "starts_with", "ends_with", "contains", "regex", "in"},
+	"query":       {"equals", "starts_with", "ends_with", "contains", "regex", "exists"},
+	"query_param": {"equals", "starts_with", "ends_with", "contains", "regex", "in", "exists"},
+	"header":      {"equals", "starts_with", "ends_with", "contains", "regex", "in", "exists"},
+	"cookie":      {"equals", "starts_with", "ends_with", "contains", "regex", "in", "exists"},
+	"country":     {"equals", "in"},
+	"ip":          {"equals", "in"},
+	"asn":         {"equals", "in"},
+}
+
+type CustomCondition struct {
+	Field      string   `json:"field"`
+	Name       *string  `json:"name"`
+	Op         string   `json:"op"`
+	Values     []string `json:"values"`
+	IgnoreCase bool     `json:"ignore_case"`
+	Negate     bool     `json:"negate"`
+}
+
+type CustomSkip struct {
+	Remaining bool    `json:"remaining"`
+	RateLimit bool    `json:"rate_limit"`
+	Challenge bool    `json:"challenge"`
+	Waf       bool    `json:"waf"`
+	WafRules  []int64 `json:"waf_rules"`
+}
+
+type CustomRule struct {
+	ID        string              `json:"id,omitempty"`
+	Name      string              `json:"name"`
+	Enabled   bool                `json:"enabled"`
+	Action    string              `json:"action"`
+	RateLimit *RateLimit          `json:"rate_limit"`
+	Skip      *CustomSkip         `json:"skip"`
+	Groups    [][]CustomCondition `json:"groups"`
+	EdgeError *string             `json:"edge_error,omitempty"`
+}
+
+type CustomRulesView struct {
+	AppID     string       `json:"app_id"`
+	Rules     []CustomRule `json:"rules"`
+	Allowed   bool         `json:"allowed"`
+	Inactive  bool         `json:"inactive"`
+	PathRules int64        `json:"path_rules"`
+	MaxRules  int64        `json:"max_rules"`
+	ETag      string       `json:"etag"`
+}
+
+func (c *Client) CustomRules(ctx context.Context, appID string) (*CustomRulesView, error) {
+	return get[CustomRulesView](ctx, c, p("/apps/%s/custom-rules", appID))
+}
+
+// SetCustomRules replaces the app's custom rules in order. With etag set, the API refuses (412) when
+// the rules changed since that version.
+func (c *Client) SetCustomRules(ctx context.Context, appID string, rules []CustomRule, etag string) (*CustomRulesView, error) {
+	if rules == nil {
+		rules = []CustomRule{}
+	}
+	var h map[string]string
+	if etag != "" {
+		h = map[string]string{"If-Match": etag}
+	}
+	var e envelope[CustomRulesView]
+	if err := c.DoWith(ctx, http.MethodPut, p("/apps/%s/custom-rules", appID), h, map[string]any{"rules": rules}, &e); err != nil {
+		return nil, err
+	}
+	return &e.Data, nil
 }
 
 type IdentityProvider struct {
@@ -566,6 +694,9 @@ type Alerts struct {
 	HasSecret     bool    `json:"has_secret"`
 	NtfyURL       *string `json:"ntfy_url"`
 	SigningSecret *string `json:"signing_secret,omitempty"`
+	// TrafficErrors and TrafficSilent turn the per-app traffic alerts on (both default on).
+	TrafficErrors bool `json:"traffic_errors"`
+	TrafficSilent bool `json:"traffic_silent"`
 }
 
 // AlertURLMax is the API's limit on webhook_url and ntfy_url.
@@ -579,10 +710,16 @@ func (c *Client) Alerts(ctx context.Context) (*Alerts, error) {
 	return &a, nil
 }
 
-// SetAlerts sends both URLs; nil clears a channel.
-func (c *Client) SetAlerts(ctx context.Context, webhookURL, ntfyURL *string) (*Alerts, error) {
+// SetAlerts sends both URLs (nil clears a channel) and the traffic alert kinds (nil keeps one).
+func (c *Client) SetAlerts(ctx context.Context, webhookURL, ntfyURL *string, trafficErrors, trafficSilent *bool) (*Alerts, error) {
 	var a Alerts
 	body := map[string]any{"webhook_url": webhookURL, "ntfy_url": ntfyURL}
+	if trafficErrors != nil {
+		body["traffic_errors"] = *trafficErrors
+	}
+	if trafficSilent != nil {
+		body["traffic_silent"] = *trafficSilent
+	}
 	if err := c.Do(ctx, http.MethodPut, "/workspace/alerts", body, &a); err != nil {
 		return nil, err
 	}

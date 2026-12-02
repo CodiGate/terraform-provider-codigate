@@ -47,6 +47,7 @@ Create an API token (`cgk_...`) in the dashboard. An **admin** token can plan an
 | `codigate_agent` | agent id |
 | `codigate_app` | app id or hostname |
 | `codigate_app_edge_rules` | app id or hostname |
+| `codigate_app_custom_rules` | app id or hostname |
 | `codigate_identity_provider` | identity provider id |
 | `codigate_domain` | domain id or name |
 | `codigate_service_token` | service token id |

@@ -88,6 +88,11 @@ func TestProviderReadsEnvironment(t *testing.T) {
 				resource.TestCheckResourceAttr("data.codigate_workspace.this", "slug", "acme"),
 				resource.TestCheckResourceAttr("data.codigate_workspace.this", "app_domain", "acme.codigate.app"),
 				resource.TestCheckResourceAttr("data.codigate_workspace.this", "plan", "business"),
+				resource.TestCheckResourceAttr("data.codigate_workspace.this", "packages.apps", "1"),
+				resource.TestCheckResourceAttr("data.codigate_workspace.this", "packages.domains", "2"),
+				resource.TestCheckResourceAttr("data.codigate_workspace.this", "limits.apps", "25"),
+				resource.TestCheckResourceAttr("data.codigate_workspace.this", "limits.domains", "20"),
+				resource.TestCheckResourceAttr("data.codigate_workspace.this", "limits.traffic_gb", "250"),
 			),
 		}},
 	})
@@ -510,6 +515,8 @@ resource "codigate_app_edge_rules" "x" {
 					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "path_rules.1.path", "/.git"),
 					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "rate_limit_per_minute", "600"),
 					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "ban.after_failed_logins", "0"),
+					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "ban.after_waf_blocks", "3"),
+					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "ban.after_not_found", "0"),
 					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "challenge.difficulty", "medium"),
 					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "challenge.cookie_minutes", "30"),
 					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "waf.mode", "block"),
@@ -521,6 +528,7 @@ resource "codigate_app_edge_rules" "x" {
 					resource.TestCheckTypeSetElemAttr("codigate_app_edge_rules.x", "waf.path_exclusions.0.rules.*", "941100"),
 					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "waf.path_exclusions.1.rules.#", "1"),
 					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "advanced_allowed", "true"),
+					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "managed_rules", "true"),
 					stateCapture(&last),
 				),
 			},
@@ -559,6 +567,84 @@ resource "codigate_app_edge_rules" "x" {
 					resource.TestCheckNoResourceAttr("codigate_app_edge_rules.x", "waf"),
 					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "deny_ips.#", "1"),
 				),
+			},
+			{
+				// Ban triggers (P3-28): each set on its own, 0 turns the firewall trigger off.
+				Config: base + `
+resource "codigate_app_edge_rules" "x" {
+  app_id = codigate_app.x.id
+  ban = {
+    after_rate_limits = 5
+    after_waf_blocks  = 0
+    after_not_found   = 40
+    window_seconds    = 600
+    duration_seconds  = 900
+  }
+}`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "ban.after_waf_blocks", "0"),
+					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "ban.after_not_found", "40"),
+					func(*terraform.State) error {
+						for _, r := range api.EdgeRulesFor() {
+							if b := r.Ban; b == nil || b.AfterWAFBlocks == nil || *b.AfterWAFBlocks != 0 || b.AfterNotFound != 40 {
+								return fmt.Errorf("ban at the API: %+v", b)
+							}
+						}
+						return nil
+					},
+				),
+			},
+			{
+				Config: base + `
+resource "codigate_app_edge_rules" "x" {
+  app_id = codigate_app.x.id
+  ban    = { window_seconds = 60, duration_seconds = 60 }
+}`,
+				ExpectError: matches(`Ban never triggers`),
+			},
+			{
+				Config: base + `
+resource "codigate_app_edge_rules" "x" {
+  app_id = codigate_app.x.id
+  ban    = { after_not_found = 1001, window_seconds = 60, duration_seconds = 60 }
+}`,
+				ExpectError: matches(`after_not_found must be 0-1000`),
+			},
+			{
+				// Managed rules (P3-24): opt out, and exclude a managed rule app-wide and under a path.
+				Config: base + `
+resource "codigate_app_edge_rules" "x" {
+  app_id        = codigate_app.x.id
+  deny_ips      = ["203.0.113.7"]
+  managed_rules = false
+  waf = {
+    mode       = "detect"
+    exclusions = [1000001]
+    path_exclusions = [{ path = "/wp-admin/", rules = [1000002, 942100] }]
+  }
+}`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "managed_rules", "false"),
+					resource.TestCheckTypeSetElemAttr("codigate_app_edge_rules.x", "waf.exclusions.*", "1000001"),
+					resource.TestCheckTypeSetElemAttr("codigate_app_edge_rules.x", "waf.path_exclusions.0.rules.*", "1000002"),
+					func(*terraform.State) error {
+						for _, r := range api.EdgeRulesFor() {
+							if r.ManagedRules != "off" {
+								return fmt.Errorf("managed_rules = %q at the API, want off", r.ManagedRules)
+							}
+						}
+						return nil
+					},
+				),
+			},
+			{
+				// Leaving it out turns managed rules back on.
+				Config: base + `
+resource "codigate_app_edge_rules" "x" {
+  app_id   = codigate_app.x.id
+  deny_ips = ["203.0.113.7"]
+}`,
+				Check: resource.TestCheckResourceAttr("codigate_app_edge_rules.x", "managed_rules", "true"),
 			},
 			{
 				// The app is deleted outside Terraform: both drop out of state.
@@ -1100,8 +1186,8 @@ func TestAlertsResource(t *testing.T) {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: factories,
 		CheckDestroy: func(*terraform.State) error {
-			if a := api.Alerts(); a.WebhookURL != nil || a.NtfyURL != nil || a.HasSecret {
-				return fmt.Errorf("alert channels not off after destroy: %+v", a)
+			if a := api.Alerts(); a.WebhookURL != nil || a.NtfyURL != nil || a.HasSecret || !a.TrafficErrors || !a.TrafficSilent {
+				return fmt.Errorf("alert channels not off (or traffic kinds not back on) after destroy: %+v", a)
 			}
 			return nil
 		},
@@ -1115,9 +1201,26 @@ func TestAlertsResource(t *testing.T) {
 					resource.TestCheckResourceAttr(res, "has_secret", "false"),
 					resource.TestCheckNoResourceAttr(res, "webhook_url"),
 					resource.TestCheckNoResourceAttr(res, "signing_secret"),
+					resource.TestCheckResourceAttr(res, "traffic_errors", "true"),
+					resource.TestCheckResourceAttr(res, "traffic_silent", "true"),
 				),
 			},
 			{
+				// The traffic alert kinds (P3-22e) can be turned off one by one.
+				Config: cfg(`  traffic_silent = false`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(res, "traffic_errors", "true"),
+					resource.TestCheckResourceAttr(res, "traffic_silent", "false"),
+					func(*terraform.State) error {
+						if a := api.Alerts(); !a.TrafficErrors || a.TrafficSilent {
+							return fmt.Errorf("traffic kinds not stored: %+v", a)
+						}
+						return nil
+					},
+				),
+			},
+			{
+				// Left out again: back to the default (on).
 				Config: cfg(`  webhook_url = "https://hooks.example.com/codigate"
   ntfy_url    = "https://ntfy.sh/acme-alerts"`),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -1273,6 +1376,117 @@ resource "codigate_app" "acc" {
 				ResourceName:      "codigate_app.acc",
 				ImportState:       true,
 				ImportStateVerify: true,
+			},
+		},
+	})
+}
+
+func TestAppAlertsMuted(t *testing.T) {
+	api, p := fake(t)
+	app := func(muted string) string {
+		return p + `
+resource "codigate_agent" "a" { name = "laptop" }
+resource "codigate_app" "wiki" {
+  name     = "Wiki"
+  hostname = "wiki.acme.codigate.app"
+  agent_id = codigate_agent.a.id
+` + muted + `
+}`
+	}
+	muted := func(want bool) resource.TestCheckFunc {
+		return func(s *terraform.State) error {
+			a, ok := api.AppByHostname("wiki.acme.codigate.app")
+			if !ok || a.AlertsMuted != want {
+				return fmt.Errorf("alerts_muted in the API: %+v, want %v", a, want)
+			}
+			return nil
+		}
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{
+				Config: app(""),
+				Check:  resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttr("codigate_app.wiki", "alerts_muted", "false"), muted(false)),
+			},
+			{
+				Config: app("  alerts_muted = true"),
+				Check:  resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttr("codigate_app.wiki", "alerts_muted", "true"), muted(true)),
+			},
+			{
+				Config: app(""),
+				Check:  resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttr("codigate_app.wiki", "alerts_muted", "false"), muted(false)),
+			},
+		},
+	})
+}
+
+func TestAppCreatedMuted(t *testing.T) {
+	_, p := fake(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{{
+			Config: p + `
+resource "codigate_agent" "a" { name = "laptop" }
+resource "codigate_app" "wiki" {
+  name         = "Wiki"
+  hostname     = "wiki.acme.codigate.app"
+  agent_id     = codigate_agent.a.id
+  alerts_muted = true
+}`,
+			Check: resource.TestCheckResourceAttr("codigate_app.wiki", "alerts_muted", "true"),
+		}},
+	})
+}
+
+func TestAppRedirectHostnames(t *testing.T) {
+	api, p := fake(t)
+	app := func(extra string) string {
+		return p + `
+resource "codigate_domain" "d" {
+  name   = "acme.verified.test"
+  verify = true
+}
+resource "codigate_agent" "a" { name = "a" }
+resource "codigate_app" "x" {
+  name       = "X"
+  hostname   = "acme.verified.test"
+  agent_id   = codigate_agent.a.id
+  depends_on = [codigate_domain.d]
+` + extra + `
+}
+data "codigate_app" "x" { id = codigate_app.x.id }`
+	}
+	inAPI := func(want ...string) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			a, ok := api.AppByHostname("acme.verified.test")
+			if !ok || strings.Join(a.RedirectHostnames, ",") != strings.Join(want, ",") {
+				return fmt.Errorf("redirect_hostnames in the API: %+v, want %v", a, want)
+			}
+			return nil
+		}
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: app(`redirect_hostnames = ["www.elsewhere.test"]`), ExpectError: matches(`Verify a domain that covers www\.elsewhere\.test`)},
+			{Config: app(`redirect_hostnames = ["WWW.acme.verified.test"]`), ExpectError: matches(`lowercase`)},
+			{
+				Config: app(`redirect_hostnames = ["www.acme.verified.test", "old.acme.verified.test"]`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("codigate_app.x", "redirect_hostnames.#", "2"),
+					resource.TestCheckTypeSetElemAttr("codigate_app.x", "redirect_hostnames.*", "www.acme.verified.test"),
+					resource.TestCheckTypeSetElemAttr("data.codigate_app.x", "redirect_hostnames.*", "old.acme.verified.test"),
+					inAPI("old.acme.verified.test", "www.acme.verified.test"),
+				),
+			},
+			{
+				Config: app(`redirect_hostnames = ["www.acme.verified.test"]`),
+				Check:  resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttr("codigate_app.x", "redirect_hostnames.#", "1"), inAPI("www.acme.verified.test")),
+			},
+			{
+				Config: app(""),
+				Check:  resource.ComposeAggregateTestCheckFunc(resource.TestCheckNoResourceAttr("codigate_app.x", "redirect_hostnames"), inAPI()),
 			},
 		},
 	})

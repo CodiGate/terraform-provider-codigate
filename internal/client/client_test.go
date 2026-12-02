@@ -77,3 +77,31 @@ func TestUnexpectedResponse(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestSetCustomRulesSendsIfMatchAndReports412(t *testing.T) {
+	var gotIfMatch string
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotIfMatch = r.Header.Get("If-Match")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusPreconditionFailed)
+		_ = json.NewEncoder(w).Encode(map[string]any{"message": "The custom rules changed since you read them."})
+	}))
+	defer srv.Close()
+
+	c := New(srv.URL+"/api/v1", "cgt_x", "test")
+	_, err := c.SetCustomRules(context.Background(), "app_1", nil, `"v1"`)
+	if gotIfMatch != `"v1"` {
+		t.Fatalf("If-Match = %q", gotIfMatch)
+	}
+	if rules, ok := gotBody["rules"].([]any); !ok || len(rules) != 0 {
+		t.Fatalf("body = %v, want rules: []", gotBody)
+	}
+	if !IsPreconditionFailed(err) || IsValidation(err) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := c.SetCustomRules(context.Background(), "app_1", nil, ""); gotIfMatch != "" || err == nil {
+		t.Fatalf("If-Match without etag = %q", gotIfMatch)
+	}
+}

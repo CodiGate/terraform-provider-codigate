@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -34,6 +35,8 @@ type alertsModel struct {
 	SigningSecret types.String `tfsdk:"signing_secret"`
 	HasSecret     types.Bool   `tfsdk:"has_secret"`
 	Allowed       types.Bool   `tfsdk:"allowed"`
+	TrafficErrors types.Bool   `tfsdk:"traffic_errors"`
+	TrafficSilent types.Bool   `tfsdk:"traffic_silent"`
 }
 
 func newAlertsResource() resource.Resource { return &alertsResource{} }
@@ -68,7 +71,7 @@ var alertURL = stringCheck{desc: "an https:// URL, at most 2000 characters", che
 
 func (r *alertsResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Extra channels for the workspace's origin health alerts: a signed webhook and an ntfy topic. " +
+		Description: "Extra channels for the workspace's alerts (origin health, and per-app traffic errors and silence): a signed webhook and an ntfy topic. " +
 			"Email to the admins needs no setup. One per workspace; destroying it turns both channels off. " +
 			"Adding a channel needs the Starter plan or higher; removing one works on every plan.",
 		Attributes: map[string]schema.Attribute{
@@ -89,6 +92,14 @@ func (r *alertsResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 			},
 			"has_secret": schema.BoolAttribute{Computed: true, Description: "Whether the workspace has a webhook signing secret."},
 			"allowed":    schema.BoolAttribute{Computed: true, Description: "Whether the workspace's plan allows webhook and ntfy alerts."},
+			"traffic_errors": schema.BoolAttribute{
+				Optional: true, Computed: true, Default: booldefault.StaticBool(true),
+				Description: "Alert when an app's share of 5xx responses jumps: at least 10% of at least 50 requests in an hour, with a recovery message. Sent to the webhook and ntfy channels only. Default true; mute single apps with `alerts_muted` on `codigate_app`.",
+			},
+			"traffic_silent": schema.BoolAttribute{
+				Optional: true, Computed: true, Default: booldefault.StaticBool(true),
+				Description: "Alert when an app with steady traffic (requests in at least 20 of the previous 24 hours, 5 or more an hour on average) gets none for an hour, with a message when traffic resumes. Sent to the webhook and ntfy channels only. Default true.",
+			},
 		},
 	}
 }
@@ -135,6 +146,8 @@ func (m *alertsModel) fill(a *client.Alerts) {
 	m.NtfyURL = strPtrValue(a.NtfyURL)
 	m.HasSecret = types.BoolValue(a.HasSecret)
 	m.Allowed = types.BoolValue(a.Allowed)
+	m.TrafficErrors = types.BoolValue(a.TrafficErrors)
+	m.TrafficSilent = types.BoolValue(a.TrafficSilent)
 	switch {
 	case a.SigningSecret != nil:
 		m.SigningSecret = types.StringValue(*a.SigningSecret)
@@ -144,7 +157,7 @@ func (m *alertsModel) fill(a *client.Alerts) {
 }
 
 func (r *alertsResource) write(ctx context.Context, plan *alertsModel, diags *diag.Diagnostics) {
-	a, err := r.client.SetAlerts(ctx, optString(plan.WebhookURL), optString(plan.NtfyURL))
+	a, err := r.client.SetAlerts(ctx, optString(plan.WebhookURL), optString(plan.NtfyURL), optBool(plan.TrafficErrors), optBool(plan.TrafficSilent))
 	if err != nil {
 		apiError(diags, "set alert channels", err)
 		return
@@ -193,9 +206,11 @@ func (r *alertsResource) Update(ctx context.Context, req resource.UpdateRequest,
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// Delete turns both channels off (the API default); email alerts to the admins stay.
+// Delete turns both channels off and the traffic alert kinds back on (the API defaults); email
+// alerts to the admins stay.
 func (r *alertsResource) Delete(ctx context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
-	if _, err := r.client.SetAlerts(ctx, nil, nil); err != nil && !client.IsNotFound(err) {
+	on := true
+	if _, err := r.client.SetAlerts(ctx, nil, nil, &on, &on); err != nil && !client.IsNotFound(err) {
 		apiError(&resp.Diagnostics, "turn alert channels off", err)
 	}
 }

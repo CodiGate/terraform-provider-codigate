@@ -35,6 +35,7 @@ output "wiki_live" {
 - `access` (String) protected (sign-in required) or public.
 - `agent_connected` (Boolean) Whether the app's agent is connected now.
 - `agent_id` (String) Agent that serves the app.
+- `alerts_muted` (Boolean) Whether the app's traffic alerts are muted.
 - `bypass_paths` (List of String) Paths that skip the login.
 - `created_at` (String) When the app was created (RFC 3339).
 - `enabled` (Boolean) Whether the app is enabled.
@@ -42,5 +43,6 @@ output "wiki_live" {
 - `live` (Boolean) Whether the app serves traffic now.
 - `name` (String) App name.
 - `not_live_reason` (String) Why the app is not live (for example `needs a verified domain`), null when live.
+- `redirect_hostnames` (Set of String) Extra hostnames the edge redirects to the app's hostname.
 - `service_tokens` (Set of String) Service token ids allowed to reach the app.
 - `url` (String) https:// URL of the app.

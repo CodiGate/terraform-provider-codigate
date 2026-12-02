@@ -33,6 +33,8 @@ resource "codigate_app_edge_rules" "wiki" {
     # API clients and webhooks can't solve a browser challenge.
     skip_paths = ["/api/", "/webhooks/stripe"]
   }
+  # Codigate's managed rules for actively exploited CVEs; on by default, false opts out.
+  managed_rules = true
   waf = {
     mode       = "block"
     exclusions = [942100]
@@ -55,11 +57,12 @@ resource "codigate_app_edge_rules" "wiki" {
 
 - `allow_countries` (Set of String) Only visitors from these countries (uppercase ISO codes) may connect. Paid plans.
 - `allow_ips` (Set of String) Only these IP addresses or CIDR ranges may connect (canonical form, at most 100).
-- `ban` (Attributes) Ban an IP address for a while after repeated rate limits or failed sign-ins. Paid plans. (see [below for nested schema](#nestedatt--ban))
+- `ban` (Attributes) Ban an IP address for a while once one trigger reaches its number within the window: rate limits, failed sign-ins, firewall blocks or 404s. Each trigger counts on its own. Paid plans. (see [below for nested schema](#nestedatt--ban))
 - `challenge` (Attributes) Browser challenge (proof of work) before the app. Paid plans. (see [below for nested schema](#nestedatt--challenge))
 - `deny_countries` (Set of String) Visitors from these countries are refused. Paid plans.
 - `deny_ips` (Set of String) These IP addresses or CIDR ranges are refused (canonical form, at most 100).
-- `path_rules` (Attributes List) Per-path actions, checked in order (at most 50). (see [below for nested schema](#nestedatt--path_rules))
+- `managed_rules` (Boolean) Managed rules Codigate publishes for actively exploited vulnerabilities, on every plan (default true). With the WAF on they follow its mode; without it, a public app still gets the emergency rules, which block. false opts the app out of both. Needs a control plane with managed rules (P3-24).
+- `path_rules` (Attributes List) Per-path actions, checked in order (at most 50, together with codigate_app_custom_rules). They run before the firewall rules of codigate_app_custom_rules. (see [below for nested schema](#nestedatt--path_rules))
 - `rate_limit_per_minute` (Number) Requests per minute per IP address (1-100000). Paid plans.
 - `waf` (Attributes) Web application firewall (OWASP CRS). Leave out to turn it off. Paid plans. (see [below for nested schema](#nestedatt--waf))
 
@@ -80,7 +83,9 @@ Required:
 Optional:
 
 - `after_failed_logins` (Number) Ban after this many failed sign-ins within the window (0 = off).
+- `after_not_found` (Number) Ban after this many 404 answers within the window (0 = off), typical for scanners. Visitors and service tokens that signed in through Codigate never count.
 - `after_rate_limits` (Number) Ban after this many rate-limited requests within the window (0 = off).
+- `after_waf_blocks` (Number) Ban after this many requests the firewall (WAF) blocked within the window (0 = off). Left out, it takes the value of after_rate_limits, which is how firewall blocks counted before they had their own trigger.
 
 
 <a id="nestedatt--challenge"></a>
@@ -116,8 +121,8 @@ Required:
 
 Optional:
 
-- `exclusions` (Set of Number) CRS rule ids to skip on the whole app, for example 942100 (at most 100).
-- `path_exclusions` (Attributes List) CRS attack rules to skip only under a path prefix, for example rule 942100 under /api/search (at most 50 paths, each path once). (see [below for nested schema](#nestedatt--waf--path_exclusions))
+- `exclusions` (Set of Number) CRS or managed rule ids to skip on the whole app, for example 942100 or 1000001 (at most 100).
+- `path_exclusions` (Attributes List) CRS attack rules or managed rules to skip only under a path prefix, for example rule 942100 under /api/search (at most 50 paths, each path once). (see [below for nested schema](#nestedatt--waf--path_exclusions))
 
 <a id="nestedatt--waf--path_exclusions"></a>
 ### Nested Schema for `waf.path_exclusions`
@@ -125,7 +130,7 @@ Optional:
 Required:
 
 - `path` (String) Lowercase path prefix, not /.
-- `rules` (Set of Number) CRS attack rule ids (910000-948999) to skip under the path, 1 to 20.
+- `rules` (Set of Number) CRS attack rule ids (910000-948999) or managed rule ids (1000000-1099999) to skip under the path, 1 to 20.
 
 ## Import
 

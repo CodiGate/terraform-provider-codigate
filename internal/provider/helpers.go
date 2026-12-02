@@ -70,6 +70,14 @@ func optString(v types.String) *string {
 	return &s
 }
 
+func optBool(v types.Bool) *bool {
+	if v.IsNull() || v.IsUnknown() {
+		return nil
+	}
+	b := v.ValueBool()
+	return &b
+}
+
 func stringSet(values []string) types.Set {
 	elems := make([]attr.Value, 0, len(values))
 	for _, v := range values {
@@ -368,9 +376,14 @@ func (v listSize) ValidateList(ctx context.Context, req validator.ListRequest, r
 type int64SetRange struct {
 	min, max int64
 	hint     string
+	// alsoMin..alsoMax is a second allowed range when alsoMax > 0.
+	alsoMin, alsoMax int64
 }
 
 func (v int64SetRange) Description(context.Context) string {
+	if v.alsoMax > 0 {
+		return fmt.Sprintf("numbers from %d to %d or %d to %d", v.min, v.max, v.alsoMin, v.alsoMax)
+	}
 	return fmt.Sprintf("numbers from %d to %d", v.min, v.max)
 }
 func (v int64SetRange) MarkdownDescription(ctx context.Context) string { return v.Description(ctx) }
@@ -383,8 +396,9 @@ func (v int64SetRange) ValidateSet(ctx context.Context, req validator.SetRequest
 		if !ok || n.IsNull() || n.IsUnknown() {
 			continue
 		}
-		if x := n.ValueInt64(); x < v.min || x > v.max {
-			resp.Diagnostics.AddAttributeError(req.Path, "Invalid rule id", fmt.Sprintf("%d is outside %d to %d%s.", x, v.min, v.max, v.hint))
+		x := n.ValueInt64()
+		if (x < v.min || x > v.max) && (v.alsoMax == 0 || x < v.alsoMin || x > v.alsoMax) {
+			resp.Diagnostics.AddAttributeError(req.Path, "Invalid rule id", fmt.Sprintf("%d is outside %s%s.", x, strings.TrimPrefix(v.Description(context.Background()), "numbers from "), v.hint))
 		}
 	}
 }

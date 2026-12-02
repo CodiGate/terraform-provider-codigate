@@ -18,6 +18,8 @@ resource "codigate_app_edge_rules" "wiki" {
     # API clients and webhooks can't solve a browser challenge.
     skip_paths = ["/api/", "/webhooks/stripe"]
   }
+  # Codigate's managed rules for actively exploited CVEs; on by default, false opts out.
+  managed_rules = true
   waf = {
     mode       = "block"
     exclusions = [942100]

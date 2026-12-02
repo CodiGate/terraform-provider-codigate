@@ -43,6 +43,8 @@ type appModel struct {
 	Policy             *policyModel `tfsdk:"policy"`
 	ServiceTokenIDs    types.Set    `tfsdk:"service_token_ids"`
 	BypassPaths        types.Set    `tfsdk:"bypass_paths"`
+	RedirectHostnames  types.Set    `tfsdk:"redirect_hostnames"`
+	AlertsMuted        types.Bool   `tfsdk:"alerts_muted"`
 	CreatedAt          types.String `tfsdk:"created_at"`
 }
 
@@ -132,6 +134,18 @@ func (r *appResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *
 				Validators:  []validator.Set{notEmptySet{}},
 				Description: "Path prefixes served without sign-in, for example /healthz (at most 20, protected access only; leave it out for none; paid plans with a verified custom domain covering the hostname).",
 			},
+			"redirect_hostnames": schema.SetAttribute{
+				ElementType: types.StringType,
+				Optional:    true,
+				Validators:  []validator.Set{notEmptySet{}, lowercaseSet},
+				Description: "Extra hostnames the edge answers with a permanent redirect (308) to `hostname`, keeping path and query, for example www.example.com or an old domain (at most 10; leave it out for none). Each must be covered by a verified custom domain of the workspace and may not be the hostname or a redirect hostname of any app. The edge issues a certificate for it and applies the app's IP, country, path, rate-limit and ban rules, but never contacts the origin and asks for no sign-in.",
+			},
+			"alerts_muted": schema.BoolAttribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     booldefault.StaticBool(false),
+				Description: "Mute this app's traffic alerts (5xx share and no traffic; see `codigate_workspace_alerts`). Origin health alerts are not affected. Defaults to false.",
+			},
 			"created_at": schema.StringAttribute{
 				Computed:      true,
 				Description:   "Creation time (RFC 3339).",
@@ -179,6 +193,7 @@ func (m *appModel) fill(a *client.App) {
 	m.Enabled = types.BoolValue(a.Enabled)
 	m.Access = types.StringValue(a.Access)
 	m.IdentityProviderID = strPtrValue(a.IdpID)
+	m.AlertsMuted = types.BoolValue(a.AlertsMuted)
 	m.CreatedAt = strPtrValue(a.CreatedAt)
 	if a.Policy == nil {
 		m.Policy = nil
@@ -196,6 +211,7 @@ func (m *appModel) fill(a *client.App) {
 	}
 	m.ServiceTokenIDs = emptyIsNull(m.ServiceTokenIDs, a.ServiceTokens)
 	m.BypassPaths = emptyIsNull(m.BypassPaths, a.BypassPaths)
+	m.RedirectHostnames = emptyIsNull(m.RedirectHostnames, a.RedirectHostnames)
 }
 
 // accessBody is the PUT /apps/{id}/access body for the planned access; ok is false when there is nothing to send.
@@ -230,7 +246,11 @@ func (r *appResource) Create(ctx context.Context, req resource.CreateRequest, re
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	a, err := r.client.CreateApp(ctx, plan.Name.ValueString(), plan.Hostname.ValueString(), plan.AgentID.ValueString())
+	redirects := setStrings(ctx, plan.RedirectHostnames, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	a, err := r.client.CreateApp(ctx, plan.Name.ValueString(), plan.Hostname.ValueString(), plan.AgentID.ValueString(), redirects)
 	if err != nil {
 		apiError(&resp.Diagnostics, "create app", err)
 		return
@@ -246,6 +266,12 @@ func (r *appResource) Create(ctx context.Context, req resource.CreateRequest, re
 	if !plan.Enabled.IsNull() && plan.Enabled.ValueBool() != a.Enabled {
 		if a, err = r.client.SetAppEnabled(ctx, plan.ID.ValueString(), plan.Enabled.ValueBool()); err != nil {
 			r.saveAfterFailure(ctx, &plan, resp, "set app enabled", err)
+			return
+		}
+	}
+	if !plan.AlertsMuted.IsNull() && !plan.AlertsMuted.IsUnknown() && plan.AlertsMuted.ValueBool() != a.AlertsMuted {
+		if a, err = r.client.UpdateApp(ctx, plan.ID.ValueString(), map[string]any{"alerts_muted": plan.AlertsMuted.ValueBool()}); err != nil {
+			r.saveAfterFailure(ctx, &plan, resp, "mute app alerts", err)
 			return
 		}
 	}
@@ -299,6 +325,19 @@ func (r *appResource) Update(ctx context.Context, req resource.UpdateRequest, re
 	}
 	if !plan.AgentID.Equal(state.AgentID) {
 		changes["agent_id"] = plan.AgentID.ValueString()
+	}
+	if !plan.AlertsMuted.IsUnknown() && !plan.AlertsMuted.Equal(state.AlertsMuted) {
+		changes["alerts_muted"] = plan.AlertsMuted.ValueBool()
+	}
+	if !plan.RedirectHostnames.Equal(state.RedirectHostnames) {
+		redirects := setStrings(ctx, plan.RedirectHostnames, &resp.Diagnostics)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if redirects == nil {
+			redirects = []string{}
+		}
+		changes["redirect_hostnames"] = redirects
 	}
 	if len(changes) > 0 {
 		if _, err := r.client.UpdateApp(ctx, id, changes); err != nil {

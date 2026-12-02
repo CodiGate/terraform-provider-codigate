@@ -3,12 +3,12 @@
 page_title: "codigate_workspace_alerts Resource - codigate"
 subcategory: ""
 description: |-
-  Extra channels for the workspace's origin health alerts: a signed webhook and an ntfy topic. Email to the admins needs no setup. One per workspace; destroying it turns both channels off. Adding a channel needs the Starter plan or higher; removing one works on every plan.
+  Extra channels for the workspace's alerts (origin health, and per-app traffic errors and silence): a signed webhook and an ntfy topic. Email to the admins needs no setup. One per workspace; destroying it turns both channels off. Adding a channel needs the Starter plan or higher; removing one works on every plan.
 ---
 
 # codigate_workspace_alerts (Resource)
 
-Extra channels for the workspace's origin health alerts: a signed webhook and an ntfy topic. Email to the admins needs no setup. One per workspace; destroying it turns both channels off. Adding a channel needs the Starter plan or higher; removing one works on every plan.
+Extra channels for the workspace's alerts (origin health, and per-app traffic errors and silence): a signed webhook and an ntfy topic. Email to the admins needs no setup. One per workspace; destroying it turns both channels off. Adding a channel needs the Starter plan or higher; removing one works on every plan.
 
 ## Example Usage
 
@@ -41,6 +41,8 @@ output "alert_signing_secret" {
 ### Optional
 
 - `ntfy_url` (String, Sensitive) ntfy topic URL, for example https://ntfy.sh/<topic>. https:// only, at most 2000 characters; the host must be public. Leave out for no ntfy alerts.
+- `traffic_errors` (Boolean) Alert when an app's share of 5xx responses jumps: at least 10% of at least 50 requests in an hour, with a recovery message. Sent to the webhook and ntfy channels only. Default true; mute single apps with `alerts_muted` on `codigate_app`.
+- `traffic_silent` (Boolean) Alert when an app with steady traffic (requests in at least 20 of the previous 24 hours, 5 or more an hour on average) gets none for an hour, with a message when traffic resumes. Sent to the webhook and ntfy channels only. Default true.
 - `webhook_url` (String, Sensitive) Webhook that receives each alert as JSON, signed like log export (X-Codigate-Signature header). https:// only, at most 2000 characters; the host must be public. Leave out for no webhook.
 
 ### Read-Only

@@ -24,12 +24,28 @@ var (
 type workspaceDataSource struct{ dataSourceBase }
 
 type workspaceModel struct {
-	ID        types.String `tfsdk:"id"`
-	Name      types.String `tfsdk:"name"`
-	Slug      types.String `tfsdk:"slug"`
-	AppDomain types.String `tfsdk:"app_domain"`
-	Plan      types.String `tfsdk:"plan"`
-	Suspended types.Bool   `tfsdk:"suspended"`
+	ID        types.String            `tfsdk:"id"`
+	Name      types.String            `tfsdk:"name"`
+	Slug      types.String            `tfsdk:"slug"`
+	AppDomain types.String            `tfsdk:"app_domain"`
+	Plan      types.String            `tfsdk:"plan"`
+	Suspended types.Bool              `tfsdk:"suspended"`
+	Packages  *workspacePackagesModel `tfsdk:"packages"`
+	Limits    *workspaceLimitsModel   `tfsdk:"limits"`
+}
+
+type workspacePackagesModel struct {
+	Apps    types.Int64 `tfsdk:"apps"`
+	Agents  types.Int64 `tfsdk:"agents"`
+	Domains types.Int64 `tfsdk:"domains"`
+}
+
+type workspaceLimitsModel struct {
+	Agents    types.Int64 `tfsdk:"agents"`
+	Apps      types.Int64 `tfsdk:"apps"`
+	Members   types.Int64 `tfsdk:"members"`
+	Domains   types.Int64 `tfsdk:"domains"`
+	TrafficGB types.Int64 `tfsdk:"traffic_gb"`
 }
 
 func newWorkspaceDataSource() datasource.DataSource { return &workspaceDataSource{} }
@@ -48,6 +64,26 @@ func (d *workspaceDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 			"app_domain": schema.StringAttribute{Computed: true, Description: "Domain for <app>.<slug> hostnames, for example acme.codigate.app."},
 			"plan":       schema.StringAttribute{Computed: true, Description: "Current plan."},
 			"suspended":  schema.BoolAttribute{Computed: true, Description: "Whether the workspace is suspended."},
+			"packages": schema.SingleNestedAttribute{
+				Computed:    true,
+				Description: "Add-on packages the workspace has (Business and Team). Bought on the Billing page in the dashboard; null on older control planes.",
+				Attributes: map[string]schema.Attribute{
+					"apps":    schema.Int64Attribute{Computed: true, Description: "Extra apps packages (10 active apps each)."},
+					"agents":  schema.Int64Attribute{Computed: true, Description: "Extra agents packages (5 agents each)."},
+					"domains": schema.Int64Attribute{Computed: true, Description: "Extra own domains packages (5 own domains each)."},
+				},
+			},
+			"limits": schema.SingleNestedAttribute{
+				Computed:    true,
+				Description: "What the plan and its packages allow. A null value means unlimited; null on older control planes.",
+				Attributes: map[string]schema.Attribute{
+					"agents":     schema.Int64Attribute{Computed: true, Description: "Agents."},
+					"apps":       schema.Int64Attribute{Computed: true, Description: "Active apps."},
+					"members":    schema.Int64Attribute{Computed: true, Description: "Members, including open invitations."},
+					"domains":    schema.Int64Attribute{Computed: true, Description: "Own domains."},
+					"traffic_gb": schema.Int64Attribute{Computed: true, Description: "Fair-use traffic per calendar month in GB; above it the edge answers 429 until the 1st."},
+				},
+			},
 		},
 	}
 }
@@ -58,10 +94,18 @@ func (d *workspaceDataSource) Read(ctx context.Context, _ datasource.ReadRequest
 		apiError(&resp.Diagnostics, "read workspace", err)
 		return
 	}
-	resp.Diagnostics.Append(resp.State.Set(ctx, &workspaceModel{
+	m := &workspaceModel{
 		ID: types.StringValue(w.ID), Name: types.StringValue(w.Name), Slug: types.StringValue(w.Slug),
 		AppDomain: types.StringValue(w.AppDomain), Plan: types.StringValue(w.Plan), Suspended: types.BoolValue(w.Suspended),
-	})...)
+	}
+	if w.Packages != nil {
+		m.Packages = &workspacePackagesModel{Apps: types.Int64Value(w.Packages.Apps), Agents: types.Int64Value(w.Packages.Agents), Domains: types.Int64Value(w.Packages.Domains)}
+	}
+	if w.Limits != nil {
+		m.Limits = &workspaceLimitsModel{Agents: types.Int64PointerValue(w.Limits.Agents), Apps: types.Int64PointerValue(w.Limits.Apps),
+			Members: types.Int64PointerValue(w.Limits.Members), Domains: types.Int64PointerValue(w.Limits.Domains), TrafficGB: types.Int64PointerValue(w.Limits.TrafficGB)}
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }
 
 // codigate_agent
@@ -168,10 +212,12 @@ type appDataModel struct {
 	IdpID         types.String `tfsdk:"identity_provider_id"`
 	ServiceTokens types.Set    `tfsdk:"service_tokens"`
 	BypassPaths   types.List   `tfsdk:"bypass_paths"`
+	Redirects     types.Set    `tfsdk:"redirect_hostnames"`
 	Enabled       types.Bool   `tfsdk:"enabled"`
 	Live          types.Bool   `tfsdk:"live"`
 	NotLiveReason types.String `tfsdk:"not_live_reason"`
 	AgentOnline   types.Bool   `tfsdk:"agent_connected"`
+	AlertsMuted   types.Bool   `tfsdk:"alerts_muted"`
 	CreatedAt     types.String `tfsdk:"created_at"`
 	URL           types.String `tfsdk:"url"`
 }
@@ -194,10 +240,12 @@ func (d *appDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, re
 			"identity_provider_id": schema.StringAttribute{Computed: true, Description: "Identity provider for login apps, null for the built-in email login."},
 			"service_tokens":       schema.SetAttribute{ElementType: types.StringType, Computed: true, Description: "Service token ids allowed to reach the app."},
 			"bypass_paths":         schema.ListAttribute{ElementType: types.StringType, Computed: true, Description: "Paths that skip the login."},
+			"redirect_hostnames":   schema.SetAttribute{ElementType: types.StringType, Computed: true, Description: "Extra hostnames the edge redirects to the app's hostname."},
 			"enabled":              schema.BoolAttribute{Computed: true, Description: "Whether the app is enabled."},
 			"live":                 schema.BoolAttribute{Computed: true, Description: "Whether the app serves traffic now."},
 			"not_live_reason":      schema.StringAttribute{Computed: true, Description: "Why the app is not live (for example `needs a verified domain`), null when live."},
 			"agent_connected":      schema.BoolAttribute{Computed: true, Description: "Whether the app's agent is connected now."},
+			"alerts_muted":         schema.BoolAttribute{Computed: true, Description: "Whether the app's traffic alerts are muted."},
 			"created_at":           schema.StringAttribute{Computed: true, Description: "When the app was created (RFC 3339)."},
 			"url":                  schema.StringAttribute{Computed: true, Description: "https:// URL of the app."},
 		},
@@ -233,8 +281,8 @@ func (d *appDataSource) Read(ctx context.Context, req datasource.ReadRequest, re
 		ID: types.StringValue(a.ID), Hostname: types.StringValue(a.Hostname), Name: types.StringValue(a.Name),
 		AgentID: strPtrValue(a.AgentID), Access: types.StringValue(a.Access), IdpID: strPtrValue(a.IdpID),
 		ServiceTokens: stringSet(a.ServiceTokens), BypassPaths: stringList(a.BypassPaths),
-		Enabled: types.BoolValue(a.Enabled), Live: types.BoolValue(a.Live), NotLiveReason: strPtrValue(a.NotLiveReason),
-		AgentOnline: types.BoolValue(a.AgentConnected), CreatedAt: strPtrValue(a.CreatedAt), URL: types.StringValue("https://" + a.Hostname),
+		Redirects: stringSet(a.RedirectHostnames), Enabled: types.BoolValue(a.Enabled), Live: types.BoolValue(a.Live), NotLiveReason: strPtrValue(a.NotLiveReason),
+		AgentOnline: types.BoolValue(a.AgentConnected), AlertsMuted: types.BoolValue(a.AlertsMuted), CreatedAt: strPtrValue(a.CreatedAt), URL: types.StringValue("https://" + a.Hostname),
 	})...)
 }
 
