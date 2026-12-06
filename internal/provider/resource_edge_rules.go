@@ -86,7 +86,7 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 	resp.Schema = schema.Schema{
 		Description: "All edge rules of one app: IP and country lists, path rules, rate limit, automatic bans, the browser challenge and the WAF. " +
 			"This resource owns the app's complete rule set: anything not in the configuration is cleared, and destroying it clears all rules. " +
-			"Country lists, rate limit, ban, challenge and WAF need a paid plan; on Free they are stored but listed in inactive. Import by app id or hostname.",
+			"Every part works on every plan, Free included. Import by app id or hostname.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:      true,
@@ -110,12 +110,12 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 			},
 			"allow_countries": schema.SetAttribute{
 				ElementType: types.StringType, Optional: true,
-				Description: "Only visitors from these countries (uppercase ISO codes) may connect. Paid plans.",
+				Description: "Only visitors from these countries (uppercase ISO codes) may connect.",
 				Validators:  []validator.Set{countryCode},
 			},
 			"deny_countries": schema.SetAttribute{
 				ElementType: types.StringType, Optional: true,
-				Description: "Visitors from these countries are refused. Paid plans.",
+				Description: "Visitors from these countries are refused.",
 				Validators:  []validator.Set{countryCode},
 			},
 			"path_rules": schema.ListNestedAttribute{
@@ -139,11 +139,11 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 			},
 			"rate_limit_per_minute": schema.Int64Attribute{
 				Optional:    true,
-				Description: "Requests per minute per IP address (1-100000). Paid plans.",
+				Description: "Requests per minute per IP address (1-100000).",
 			},
 			"ban": schema.SingleNestedAttribute{
 				Optional:    true,
-				Description: "Ban an IP address for a while once one trigger reaches its number within the window: rate limits, failed sign-ins, firewall blocks or 404s. Each trigger counts on its own. Paid plans.",
+				Description: "Ban an IP address for a while once one trigger reaches its number within the window: rate limits, failed sign-ins, firewall blocks or 404s. Each trigger counts on its own.",
 				Attributes: map[string]schema.Attribute{
 					"after_rate_limits": schema.Int64Attribute{
 						Optional: true, Computed: true, Default: int64default.StaticInt64(0),
@@ -167,7 +167,7 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 			},
 			"challenge": schema.SingleNestedAttribute{
 				Optional:    true,
-				Description: "Browser challenge (proof of work) before the app. Paid plans.",
+				Description: "Browser challenge (proof of work) before the app.",
 				Attributes: map[string]schema.Attribute{
 					"mode": schema.StringAttribute{
 						Required: true, Description: "on (always) or auto (when an IP sends more than auto_per_minute requests).",
@@ -197,7 +197,7 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 			},
 			"waf": schema.SingleNestedAttribute{
 				Optional:    true,
-				Description: "Web application firewall (OWASP CRS). Leave out to turn it off. Paid plans.",
+				Description: "Web application firewall (OWASP CRS). Leave out to turn it off.",
 				Attributes: map[string]schema.Attribute{
 					"mode": schema.StringAttribute{
 						Required: true, Description: "detect (log only) or block.",
@@ -244,7 +244,7 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 			},
 			"advanced_allowed": schema.BoolAttribute{
 				Computed:    true,
-				Description: "Whether the workspace plan enforces the paid parts.",
+				Description: "Whether the workspace plan allows every part; true on every plan since price list v3.",
 			},
 			"inactive": schema.ListAttribute{
 				ElementType: types.StringType, Computed: true,

@@ -2,6 +2,12 @@
 
 Every release in [github.com/codigate/terraform-provider-codigate](https://github.com/codigate/terraform-provider-codigate/releases) is one commit with the section below as its message, and is published to the Terraform Registry as `codigate/codigate`.
 
+## 0.5.0
+
+- Data source `codigate_workspace`: `packages` is removed. Add-on packages no longer exist (price list v3: plans include apps, extra apps cost €3 a month each), and the control plane stopped sending it, so it was always null. Remove any reference to `packages` from your configuration.
+- Data source `codigate_workspace`: `limits.max_apps` (most active apps the plan allows, extra apps included) and `limits.share_mbit` (bandwidth share of the workspace for all its apps together). `limits.apps` is now the number of apps the plan includes, and `limits.traffic_gb` is fair use that is never billed (Free is slowed, paid plans never).
+- Descriptions: `codigate_app_edge_rules` no longer calls country lists, rate limit, ban, challenge and WAF paid-only (they work on every plan since price list v3); `codigate_log_destination` says Business plan and up.
+
 ## 0.4.0
 
 - Data source `codigate_workspace`: `packages` (the add-on packages for extra apps, agents and own domains on Business and Team) and `limits` (agents, active apps, members, own domains and fair-use traffic in GB that the plan and its packages allow; null means unlimited). Both are null with a control plane from before add-on packages.

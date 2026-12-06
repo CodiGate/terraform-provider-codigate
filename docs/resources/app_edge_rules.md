@@ -3,12 +3,12 @@
 page_title: "codigate_app_edge_rules Resource - codigate"
 subcategory: ""
 description: |-
-  All edge rules of one app: IP and country lists, path rules, rate limit, automatic bans, the browser challenge and the WAF. This resource owns the app's complete rule set: anything not in the configuration is cleared, and destroying it clears all rules. Country lists, rate limit, ban, challenge and WAF need a paid plan; on Free they are stored but listed in inactive. Import by app id or hostname.
+  All edge rules of one app: IP and country lists, path rules, rate limit, automatic bans, the browser challenge and the WAF. This resource owns the app's complete rule set: anything not in the configuration is cleared, and destroying it clears all rules. Every part works on every plan, Free included. Import by app id or hostname.
 ---
 
 # codigate_app_edge_rules (Resource)
 
-All edge rules of one app: IP and country lists, path rules, rate limit, automatic bans, the browser challenge and the WAF. This resource owns the app's complete rule set: anything not in the configuration is cleared, and destroying it clears all rules. Country lists, rate limit, ban, challenge and WAF need a paid plan; on Free they are stored but listed in inactive. Import by app id or hostname.
+All edge rules of one app: IP and country lists, path rules, rate limit, automatic bans, the browser challenge and the WAF. This resource owns the app's complete rule set: anything not in the configuration is cleared, and destroying it clears all rules. Every part works on every plan, Free included. Import by app id or hostname.
 
 ## Example Usage
 
@@ -55,20 +55,20 @@ resource "codigate_app_edge_rules" "wiki" {
 
 ### Optional
 
-- `allow_countries` (Set of String) Only visitors from these countries (uppercase ISO codes) may connect. Paid plans.
+- `allow_countries` (Set of String) Only visitors from these countries (uppercase ISO codes) may connect.
 - `allow_ips` (Set of String) Only these IP addresses or CIDR ranges may connect (canonical form, at most 100).
-- `ban` (Attributes) Ban an IP address for a while once one trigger reaches its number within the window: rate limits, failed sign-ins, firewall blocks or 404s. Each trigger counts on its own. Paid plans. (see [below for nested schema](#nestedatt--ban))
-- `challenge` (Attributes) Browser challenge (proof of work) before the app. Paid plans. (see [below for nested schema](#nestedatt--challenge))
-- `deny_countries` (Set of String) Visitors from these countries are refused. Paid plans.
+- `ban` (Attributes) Ban an IP address for a while once one trigger reaches its number within the window: rate limits, failed sign-ins, firewall blocks or 404s. Each trigger counts on its own. (see [below for nested schema](#nestedatt--ban))
+- `challenge` (Attributes) Browser challenge (proof of work) before the app. (see [below for nested schema](#nestedatt--challenge))
+- `deny_countries` (Set of String) Visitors from these countries are refused.
 - `deny_ips` (Set of String) These IP addresses or CIDR ranges are refused (canonical form, at most 100).
 - `managed_rules` (Boolean) Managed rules Codigate publishes for actively exploited vulnerabilities, on every plan (default true). With the WAF on they follow its mode; without it, a public app still gets the emergency rules, which block. false opts the app out of both. Needs a control plane with managed rules (P3-24).
 - `path_rules` (Attributes List) Per-path actions, checked in order (at most 50, together with codigate_app_custom_rules). They run before the firewall rules of codigate_app_custom_rules. (see [below for nested schema](#nestedatt--path_rules))
-- `rate_limit_per_minute` (Number) Requests per minute per IP address (1-100000). Paid plans.
-- `waf` (Attributes) Web application firewall (OWASP CRS). Leave out to turn it off. Paid plans. (see [below for nested schema](#nestedatt--waf))
+- `rate_limit_per_minute` (Number) Requests per minute per IP address (1-100000).
+- `waf` (Attributes) Web application firewall (OWASP CRS). Leave out to turn it off. (see [below for nested schema](#nestedatt--waf))
 
 ### Read-Only
 
-- `advanced_allowed` (Boolean) Whether the workspace plan enforces the paid parts.
+- `advanced_allowed` (Boolean) Whether the workspace plan allows every part; true on every plan since price list v3.
 - `id` (String) Same as app_id.
 - `inactive` (List of String) Stored parts the edge does not enforce on the current plan.
 

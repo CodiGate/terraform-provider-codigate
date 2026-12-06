@@ -165,25 +165,19 @@ type Workspace struct {
 	AppDomain string `json:"app_domain"`
 	Plan      string `json:"plan"`
 	Suspended bool   `json:"suspended"`
-	// Packages and Limits are nil on control planes from before add-on packages.
-	Packages *WorkspacePackages `json:"packages"`
-	Limits   *WorkspaceLimits   `json:"limits"`
+	// Limits is nil on control planes from before plan limits were in the API.
+	Limits *WorkspaceLimits `json:"limits"`
 }
 
-// WorkspacePackages is the number of add-on packages per type (Business and Team).
-type WorkspacePackages struct {
-	Apps    int64 `json:"apps"`
-	Agents  int64 `json:"agents"`
-	Domains int64 `json:"domains"`
-}
-
-// WorkspaceLimits is what the plan and its packages allow; nil means unlimited.
+// WorkspaceLimits is what the plan includes; nil means unlimited.
 type WorkspaceLimits struct {
 	Agents    *int64 `json:"agents"`
 	Apps      *int64 `json:"apps"`
+	MaxApps   *int64 `json:"max_apps"`
 	Members   *int64 `json:"members"`
 	Domains   *int64 `json:"domains"`
 	TrafficGB *int64 `json:"traffic_gb"`
+	ShareMbit *int64 `json:"share_mbit"`
 }
 
 func (c *Client) Workspace(ctx context.Context) (*Workspace, error) {

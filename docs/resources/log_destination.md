@@ -3,12 +3,12 @@
 page_title: "codigate_log_destination Resource - codigate"
 subcategory: ""
 description: |-
-  Streams access and audit logs to an HTTPS webhook, a syslog server (TLS) or S3-compatible storage. Paid plans.
+  Streams access and audit logs to an HTTPS webhook, a syslog server (TLS) or S3-compatible storage. Business plan and up.
 ---
 
 # codigate_log_destination (Resource)
 
-Streams access and audit logs to an HTTPS webhook, a syslog server (TLS) or S3-compatible storage. Paid plans.
+Streams access and audit logs to an HTTPS webhook, a syslog server (TLS) or S3-compatible storage. Business plan and up.
 
 ## Example Usage
 

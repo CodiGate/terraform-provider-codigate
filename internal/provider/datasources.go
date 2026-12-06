@@ -24,28 +24,23 @@ var (
 type workspaceDataSource struct{ dataSourceBase }
 
 type workspaceModel struct {
-	ID        types.String            `tfsdk:"id"`
-	Name      types.String            `tfsdk:"name"`
-	Slug      types.String            `tfsdk:"slug"`
-	AppDomain types.String            `tfsdk:"app_domain"`
-	Plan      types.String            `tfsdk:"plan"`
-	Suspended types.Bool              `tfsdk:"suspended"`
-	Packages  *workspacePackagesModel `tfsdk:"packages"`
-	Limits    *workspaceLimitsModel   `tfsdk:"limits"`
-}
-
-type workspacePackagesModel struct {
-	Apps    types.Int64 `tfsdk:"apps"`
-	Agents  types.Int64 `tfsdk:"agents"`
-	Domains types.Int64 `tfsdk:"domains"`
+	ID        types.String          `tfsdk:"id"`
+	Name      types.String          `tfsdk:"name"`
+	Slug      types.String          `tfsdk:"slug"`
+	AppDomain types.String          `tfsdk:"app_domain"`
+	Plan      types.String          `tfsdk:"plan"`
+	Suspended types.Bool            `tfsdk:"suspended"`
+	Limits    *workspaceLimitsModel `tfsdk:"limits"`
 }
 
 type workspaceLimitsModel struct {
 	Agents    types.Int64 `tfsdk:"agents"`
 	Apps      types.Int64 `tfsdk:"apps"`
+	MaxApps   types.Int64 `tfsdk:"max_apps"`
 	Members   types.Int64 `tfsdk:"members"`
 	Domains   types.Int64 `tfsdk:"domains"`
 	TrafficGB types.Int64 `tfsdk:"traffic_gb"`
+	ShareMbit types.Int64 `tfsdk:"share_mbit"`
 }
 
 func newWorkspaceDataSource() datasource.DataSource { return &workspaceDataSource{} }
@@ -64,24 +59,17 @@ func (d *workspaceDataSource) Schema(_ context.Context, _ datasource.SchemaReque
 			"app_domain": schema.StringAttribute{Computed: true, Description: "Domain for <app>.<slug> hostnames, for example acme.codigate.app."},
 			"plan":       schema.StringAttribute{Computed: true, Description: "Current plan."},
 			"suspended":  schema.BoolAttribute{Computed: true, Description: "Whether the workspace is suspended."},
-			"packages": schema.SingleNestedAttribute{
-				Computed:    true,
-				Description: "Add-on packages the workspace has (Business and Team). Bought on the Billing page in the dashboard; null on older control planes.",
-				Attributes: map[string]schema.Attribute{
-					"apps":    schema.Int64Attribute{Computed: true, Description: "Extra apps packages (10 active apps each)."},
-					"agents":  schema.Int64Attribute{Computed: true, Description: "Extra agents packages (5 agents each)."},
-					"domains": schema.Int64Attribute{Computed: true, Description: "Extra own domains packages (5 own domains each)."},
-				},
-			},
 			"limits": schema.SingleNestedAttribute{
 				Computed:    true,
-				Description: "What the plan and its packages allow. A null value means unlimited; null on older control planes.",
+				Description: "What the plan includes. A null value means unlimited; null on older control planes.",
 				Attributes: map[string]schema.Attribute{
 					"agents":     schema.Int64Attribute{Computed: true, Description: "Agents."},
-					"apps":       schema.Int64Attribute{Computed: true, Description: "Active apps."},
+					"apps":       schema.Int64Attribute{Computed: true, Description: "Active apps included in the plan; each one above it is an extra app (€3 a month)."},
+					"max_apps":   schema.Int64Attribute{Computed: true, Description: "Most active apps the plan allows, extra apps included; above it, the next plan is the way up."},
 					"members":    schema.Int64Attribute{Computed: true, Description: "Members, including open invitations."},
 					"domains":    schema.Int64Attribute{Computed: true, Description: "Own domains."},
-					"traffic_gb": schema.Int64Attribute{Computed: true, Description: "Fair-use traffic per calendar month in GB; above it the edge answers 429 until the 1st."},
+					"traffic_gb": schema.Int64Attribute{Computed: true, Description: "Fair-use traffic per calendar month in GB. Never billed: you get an email at 80% and 100%; Free is slowed to 2 Mbit/s per app until the 1st, paid plans are never slowed."},
+					"share_mbit": schema.Int64Attribute{Computed: true, Description: "Bandwidth share of the workspace in Mbit/s, for all its apps together."},
 				},
 			},
 		},
@@ -98,12 +86,9 @@ func (d *workspaceDataSource) Read(ctx context.Context, _ datasource.ReadRequest
 		ID: types.StringValue(w.ID), Name: types.StringValue(w.Name), Slug: types.StringValue(w.Slug),
 		AppDomain: types.StringValue(w.AppDomain), Plan: types.StringValue(w.Plan), Suspended: types.BoolValue(w.Suspended),
 	}
-	if w.Packages != nil {
-		m.Packages = &workspacePackagesModel{Apps: types.Int64Value(w.Packages.Apps), Agents: types.Int64Value(w.Packages.Agents), Domains: types.Int64Value(w.Packages.Domains)}
-	}
 	if w.Limits != nil {
-		m.Limits = &workspaceLimitsModel{Agents: types.Int64PointerValue(w.Limits.Agents), Apps: types.Int64PointerValue(w.Limits.Apps),
-			Members: types.Int64PointerValue(w.Limits.Members), Domains: types.Int64PointerValue(w.Limits.Domains), TrafficGB: types.Int64PointerValue(w.Limits.TrafficGB)}
+		m.Limits = &workspaceLimitsModel{Agents: types.Int64PointerValue(w.Limits.Agents), Apps: types.Int64PointerValue(w.Limits.Apps), MaxApps: types.Int64PointerValue(w.Limits.MaxApps),
+			Members: types.Int64PointerValue(w.Limits.Members), Domains: types.Int64PointerValue(w.Limits.Domains), TrafficGB: types.Int64PointerValue(w.Limits.TrafficGB), ShareMbit: types.Int64PointerValue(w.Limits.ShareMbit)}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, m)...)
 }

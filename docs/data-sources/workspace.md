@@ -27,9 +27,8 @@ output "app_domain" {
 
 - `app_domain` (String) Domain for <app>.<slug> hostnames, for example acme.codigate.app.
 - `id` (String) Workspace id (ws_...).
-- `limits` (Attributes) What the plan and its packages allow. A null value means unlimited; null on older control planes. (see [below for nested schema](#nestedatt--limits))
+- `limits` (Attributes) What the plan includes. A null value means unlimited; null on older control planes. (see [below for nested schema](#nestedatt--limits))
 - `name` (String) Workspace name.
-- `packages` (Attributes) Add-on packages the workspace has (Business and Team). Bought on the Billing page in the dashboard; null on older control planes. (see [below for nested schema](#nestedatt--packages))
 - `plan` (String) Current plan.
 - `slug` (String) Workspace slug.
 - `suspended` (Boolean) Whether the workspace is suspended.
@@ -40,17 +39,9 @@ output "app_domain" {
 Read-Only:
 
 - `agents` (Number) Agents.
-- `apps` (Number) Active apps.
+- `apps` (Number) Active apps included in the plan; each one above it is an extra app (€3 a month).
 - `domains` (Number) Own domains.
+- `max_apps` (Number) Most active apps the plan allows, extra apps included; above it, the next plan is the way up.
 - `members` (Number) Members, including open invitations.
-- `traffic_gb` (Number) Fair-use traffic per calendar month in GB; above it the edge answers 429 until the 1st.
-
-
-<a id="nestedatt--packages"></a>
-### Nested Schema for `packages`
-
-Read-Only:
-
-- `agents` (Number) Extra agents packages (5 agents each).
-- `apps` (Number) Extra apps packages (10 active apps each).
-- `domains` (Number) Extra own domains packages (5 own domains each).
+- `share_mbit` (Number) Bandwidth share of the workspace in Mbit/s, for all its apps together.
+- `traffic_gb` (Number) Fair-use traffic per calendar month in GB. Never billed: you get an email at 80% and 100%; Free is slowed to 2 Mbit/s per app until the 1st, paid plans are never slowed.

@@ -69,7 +69,7 @@ func (r *logDestinationResource) Schema(_ context.Context, _ resource.SchemaRequ
 		return schema.StringAttribute{Optional: true, Description: desc}
 	}
 	resp.Schema = schema.Schema{
-		Description: "Streams access and audit logs to an HTTPS webhook, a syslog server (TLS) or S3-compatible storage. Paid plans.",
+		Description: "Streams access and audit logs to an HTTPS webhook, a syslog server (TLS) or S3-compatible storage. Business plan and up.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{Computed: true, Description: "Destination id.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"type": schema.StringAttribute{

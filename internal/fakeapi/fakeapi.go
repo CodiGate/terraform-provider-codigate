@@ -230,8 +230,7 @@ func (a *API) route(method string, seg []string, b map[string]any) (int, any, *a
 		switch key {
 		case "GET workspace":
 			return 200, map[string]any{"id": "ws_fake", "name": "Acme", "slug": "acme", "app_domain": a.AppDomain, "plan": "business", "suspended": false,
-				"packages": map[string]any{"apps": 1, "agents": 0, "domains": 2},
-				"limits":   map[string]any{"agents": 10, "apps": 25, "members": 25, "domains": 20, "traffic_gb": 250}}, nil
+				"limits": map[string]any{"agents": nil, "apps": 40, "max_apps": nil, "members": 100, "domains": nil, "traffic_gb": 5000, "share_mbit": 500}}, nil
 		case "GET agents":
 			return 200, data(sorted(a.agents, func(x *client.Agent) string { return x.Name })), nil
 		case "POST agents":
