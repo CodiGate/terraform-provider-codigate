@@ -14,6 +14,19 @@ resource "codigate_app" "wiki" {
   bypass_paths      = ["/health"]
 }
 
+# Staff sign in with Okta (group engineering), workspace members with the admin
+# or owner role through Codigate; the sign-in page lists them in this order.
+resource "codigate_app" "grafana" {
+  name                  = "Grafana"
+  hostname              = "grafana.example.com"
+  agent_id              = codigate_agent.home.id
+  identity_provider_ids = [codigate_identity_provider.okta.id, codigate_identity_provider.members.id]
+  policy = {
+    groups     = ["engineering"]
+    idp_groups = { (codigate_identity_provider.members.id) = ["admin", "owner"] }
+  }
+}
+
 resource "codigate_app" "status" {
   name     = "Status page"
   hostname = "status.example.com"

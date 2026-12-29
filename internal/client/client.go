@@ -21,7 +21,9 @@ type Client struct {
 	BaseURL   string
 	Token     string
 	UserAgent string
-	HTTP      *http.Client
+	// Workspace is the customer workspace (ws_...) a partner token works in, sent as Codigate-Workspace.
+	CustomerWorkspace string
+	HTTP              *http.Client
 }
 
 // New returns a client for baseURL (for example https://app.codigate.nl/api/v1).
@@ -103,6 +105,9 @@ func (c *Client) DoWith(ctx context.Context, method, path string, headers map[st
 	}
 	if c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
+	}
+	if c.CustomerWorkspace != "" && !strings.HasPrefix(path, "/partner") {
+		req.Header.Set("Codigate-Workspace", c.CustomerWorkspace)
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -194,7 +199,9 @@ type Agent struct {
 	Connected  bool    `json:"connected"`
 	LastSeenAt *string `json:"last_seen_at"`
 	Version    *string `json:"version"`
-	CreatedAt  *string `json:"created_at"`
+	// AlertsMuted is absent on control planes from before P3-86.
+	AlertsMuted bool    `json:"alerts_muted"`
+	CreatedAt   *string `json:"created_at"`
 }
 
 type agentWithToken struct {
@@ -223,8 +230,9 @@ func (c *Client) CreateAgent(ctx context.Context, name string) (*Agent, string, 
 	return &out.Data, out.Token, nil
 }
 
-func (c *Client) RenameAgent(ctx context.Context, id, name string) (*Agent, error) {
-	return send[Agent](ctx, c, http.MethodPatch, p("/agents/%s", id), map[string]any{"name": name})
+// UpdateAgent changes name and alerts_muted; what is not in changes stays as it is.
+func (c *Client) UpdateAgent(ctx context.Context, id string, changes map[string]any) (*Agent, error) {
+	return send[Agent](ctx, c, http.MethodPatch, p("/agents/%s", id), changes)
 }
 
 func (c *Client) RotateAgent(ctx context.Context, id string) (*Agent, string, error) {
@@ -244,15 +252,64 @@ type Policy struct {
 	Emails       []string `json:"emails"`
 	EmailDomains []string `json:"email_domains"`
 	Groups       []string `json:"groups"`
+	// IdpGroups holds groups at the app's other identity providers, by provider id (ADR 0050).
+	IdpGroups IdpGroups `json:"idp_groups,omitempty"`
+	// IdpRules holds one rule per identity provider, by provider id (ADR 0051). With it the fields above stay empty.
+	IdpRules IdpRules `json:"idp_rules,omitempty"`
+}
+
+// IdpRule is who may sign in through one identity provider.
+type IdpRule struct {
+	Everyone     bool     `json:"everyone,omitempty"`
+	Emails       []string `json:"emails,omitempty"`
+	EmailDomains []string `json:"email_domains,omitempty"`
+	Groups       []string `json:"groups,omitempty"`
+	Subjects     []string `json:"subjects,omitempty"`
+}
+
+// IdpRules maps an identity provider id to its rule.
+type IdpRules map[string]IdpRule
+
+// UnmarshalJSON also takes the empty JSON array a PHP backend may send for an empty map.
+func (r *IdpRules) UnmarshalJSON(b []byte) error {
+	if s := strings.TrimSpace(string(b)); s == "[]" || s == "null" {
+		*r = nil
+		return nil
+	}
+	var m map[string]IdpRule
+	if err := json.Unmarshal(b, &m); err != nil {
+		return err
+	}
+	*r = m
+	return nil
+}
+
+// IdpGroups maps an identity provider id to group names.
+type IdpGroups map[string][]string
+
+// UnmarshalJSON also takes the empty JSON array a PHP backend may send for an empty map.
+func (g *IdpGroups) UnmarshalJSON(b []byte) error {
+	if s := strings.TrimSpace(string(b)); s == "[]" || s == "null" {
+		*g = nil
+		return nil
+	}
+	var m map[string][]string
+	if err := json.Unmarshal(b, &m); err != nil {
+		return err
+	}
+	*g = m
+	return nil
 }
 
 type App struct {
-	ID            string   `json:"id"`
-	Name          string   `json:"name"`
-	Hostname      string   `json:"hostname"`
-	AgentID       *string  `json:"agent_id"`
-	Access        string   `json:"access"`
-	IdpID         *string  `json:"idp_id"`
+	ID       string  `json:"id"`
+	Name     string  `json:"name"`
+	Hostname string  `json:"hostname"`
+	AgentID  *string `json:"agent_id"`
+	Access   string  `json:"access"`
+	IdpID    *string `json:"idp_id"`
+	// IdpIDs is the ordered list of identity providers; the first equals IdpID.
+	IdpIDs        []string `json:"idp_ids"`
 	Policy        *Policy  `json:"policy"`
 	ServiceTokens []string `json:"service_tokens"`
 	BypassPaths   []string `json:"bypass_paths"`
@@ -263,13 +320,16 @@ type App struct {
 	NotLiveReason     *string  `json:"not_live_reason"`
 	AgentConnected    bool     `json:"agent_connected"`
 	AlertsMuted       bool     `json:"alerts_muted"`
+	HSTS              bool     `json:"hsts"`
 	CreatedAt         *string  `json:"created_at"`
 }
 
 // AppAccess is the body of PUT /apps/{id}/access.
 type AppAccess struct {
-	Access        string   `json:"access"`
-	IdpID         *string  `json:"idp_id"`
+	Access string  `json:"access"`
+	IdpID  *string `json:"idp_id"`
+	// IdpIDs, when set, wins over IdpID (which then must be its first element).
+	IdpIDs        []string `json:"idp_ids,omitempty"`
 	Policy        *Policy  `json:"policy"`
 	ServiceTokens []string `json:"service_tokens"`
 	BypassPaths   []string `json:"bypass_paths"`
@@ -432,6 +492,26 @@ func (c *Client) EdgeRules(ctx context.Context, appID string) (*EdgeRulesView, e
 	return get[EdgeRulesView](ctx, c, p("/apps/%s/edge-rules", appID))
 }
 
+// AppDefaults are the login and edge rules every new app of the workspace copies once (P3-67, ADR 0058).
+type AppDefaults struct {
+	Access    *AppDefaultsAccess `json:"access"`
+	EdgeRules *EdgeRules         `json:"edge_rules"`
+}
+
+type AppDefaultsAccess struct {
+	IdentityProviders []string `json:"identity_providers"`
+	Policy            *Policy  `json:"policy,omitempty"`
+}
+
+func (c *Client) AppDefaults(ctx context.Context) (*AppDefaults, error) {
+	return get[AppDefaults](ctx, c, "/workspace/app-defaults")
+}
+
+// SetAppDefaults replaces the defaults for new apps; a nil part is cleared. Existing apps don't change.
+func (c *Client) SetAppDefaults(ctx context.Context, d AppDefaults) (*AppDefaults, error) {
+	return send[AppDefaults](ctx, c, http.MethodPut, "/workspace/app-defaults", d)
+}
+
 // SetEdgeRules replaces all edge rules of the app; a part left out is cleared.
 func (c *Client) SetEdgeRules(ctx context.Context, appID string, rules EdgeRules) (*EdgeRulesView, error) {
 	return send[EdgeRulesView](ctx, c, http.MethodPut, p("/apps/%s/edge-rules", appID), rules)
@@ -457,7 +537,11 @@ var CustomRuleFieldOps = map[string][]string{
 	"country":     {"equals", "in"},
 	"ip":          {"equals", "in"},
 	"asn":         {"equals", "in"},
+	"bot":         {"equals", "in"},
 }
+
+// CustomRuleBotClasses are the values of the field "bot" (ADR 0059).
+var CustomRuleBotClasses = []string{"ai_crawler", "ai_assistant", "verified"}
 
 type CustomCondition struct {
 	Field      string   `json:"field"`
@@ -718,4 +802,76 @@ func (c *Client) SetAlerts(ctx context.Context, webhookURL, ntfyURL *string, tra
 		return nil, err
 	}
 	return &a, nil
+}
+
+// Customer is a customer workspace of an MSP partner (partner API, ADR 0058).
+type Customer struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Slug         string `json:"slug"`
+	Plan         string `json:"plan"`
+	Apps         int    `json:"apps"`
+	Agents       int    `json:"agents"`
+	AgentsOnline int    `json:"agents_online"`
+	Suspended    bool   `json:"suspended"`
+}
+
+// CustomerUpdate changes a customer workspace; a nil field stays.
+type CustomerUpdate struct {
+	Name *string `json:"name,omitempty"`
+	Plan *string `json:"plan,omitempty"`
+}
+
+// Customers lists the partner's customer workspaces; it needs a partner token (cgm_).
+func (c *Client) Customers(ctx context.Context) ([]Customer, error) {
+	list, err := get[[]Customer](ctx, c, "/partner/customers")
+	if err != nil {
+		return nil, err
+	}
+	return *list, nil
+}
+
+func (c *Client) Customer(ctx context.Context, id string) (*Customer, error) {
+	return get[Customer](ctx, c, p("/partner/customers/%s", id))
+}
+
+// NewCustomer creates a customer workspace, optionally from a template (tpl_...) with the fields it asks for.
+type NewCustomer struct {
+	Name              string `json:"name"`
+	Plan              string `json:"plan"`
+	Template          string `json:"template,omitempty"`
+	EntraTenantID     string `json:"entra_tenant_id,omitempty"`
+	EntraClientID     string `json:"entra_client_id,omitempty"`
+	EntraClientSecret string `json:"entra_client_secret,omitempty"`
+	EmailDomain       string `json:"email_domain,omitempty"`
+	ContactEmail      string `json:"contact_email,omitempty"`
+}
+
+// CustomerSetup is what creating a customer from a template did; the agent token is only returned here.
+type CustomerSetup struct {
+	Agent                *string  `json:"agent"`
+	AgentToken           *string  `json:"agent_token"`
+	EntraAdminConsentURL *string  `json:"entra_admin_consent_url"`
+	Invited              *string  `json:"invited"`
+	Skipped              []string `json:"skipped"`
+}
+
+func (c *Client) CreateCustomer(ctx context.Context, in NewCustomer) (*Customer, *CustomerSetup, error) {
+	var out struct {
+		Data  Customer       `json:"data"`
+		Setup *CustomerSetup `json:"setup"`
+	}
+	if err := c.Do(ctx, http.MethodPost, "/partner/customers", in, &out); err != nil {
+		return nil, nil, err
+	}
+	return &out.Data, out.Setup, nil
+}
+
+func (c *Client) UpdateCustomer(ctx context.Context, id string, u CustomerUpdate) (*Customer, error) {
+	return send[Customer](ctx, c, http.MethodPatch, p("/partner/customers/%s", id), u)
+}
+
+// DeleteCustomer deletes the customer workspace with everything in it.
+func (c *Client) DeleteCustomer(ctx context.Context, id string) error {
+	return c.Do(ctx, http.MethodDelete, p("/partner/customers/%s", id), nil, nil)
 }

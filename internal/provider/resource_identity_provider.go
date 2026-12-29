@@ -44,7 +44,7 @@ func (r *identityProviderResource) Metadata(_ context.Context, req resource.Meta
 
 func (r *identityProviderResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "An identity provider that protected apps sign people in with: your own OIDC provider, or type email for one-time codes by email.",
+		Description: "An identity provider that protected apps sign people in with: your own OIDC provider, type email for one-time codes by email, or type members for the workspace's own Codigate members (their dashboard login with 2FA; at most one per workspace).",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:      true,
@@ -58,8 +58,8 @@ func (r *identityProviderResource) Schema(_ context.Context, _ resource.SchemaRe
 			},
 			"type": schema.StringAttribute{
 				Optional: true, Computed: true, Default: stringdefault.StaticString("oidc"),
-				Description:   "oidc (default) or email. Changing it replaces the identity provider.",
-				Validators:    []validator.String{oneOf("oidc", "email")},
+				Description:   "oidc (default), email or members. Changing it replaces the identity provider.",
+				Validators:    []validator.String{oneOf("oidc", "email", "members")},
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"issuer": schema.StringAttribute{
@@ -89,7 +89,7 @@ func (r *identityProviderResource) Schema(_ context.Context, _ resource.SchemaRe
 			},
 			"redirect_uri": schema.StringAttribute{
 				Computed:      true,
-				Description:   "Redirect URI to register at the OIDC provider (null for email).",
+				Description:   "Redirect URI to register at the OIDC provider (null for email and members).",
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 		},
@@ -102,13 +102,13 @@ func (r *identityProviderResource) ValidateConfig(ctx context.Context, req resou
 	if resp.Diagnostics.HasError() || cfg.Type.IsUnknown() {
 		return
 	}
-	if cfg.Type.ValueString() == "email" {
+	if typ := cfg.Type.ValueString(); !cfg.Type.IsNull() && typ != "oidc" {
 		for name, v := range map[string]bool{
 			"issuer": !cfg.Issuer.IsNull(), "client_id": !cfg.ClientID.IsNull(), "client_secret": !cfg.ClientSecret.IsNull(),
 			"scopes": !cfg.Scopes.IsNull(), "groups_claim": !cfg.GroupsClaim.IsNull(),
 		} {
 			if v {
-				resp.Diagnostics.AddAttributeError(path.Root(name), "Not used for email", name+" only applies to type oidc.")
+				resp.Diagnostics.AddAttributeError(path.Root(name), "Not used for "+typ, name+" only applies to type oidc.")
 			}
 		}
 		return
@@ -121,14 +121,14 @@ func (r *identityProviderResource) ValidateConfig(ctx context.Context, req resou
 	}
 }
 
-func (m *identityProviderModel) isEmail() bool { return m.Type.ValueString() == "email" }
+func (m *identityProviderModel) isOIDC() bool { return m.Type.ValueString() == "oidc" }
 
 func (m *identityProviderModel) fill(idp *client.IdentityProvider) {
 	m.ID = types.StringValue(idp.ID)
 	m.Name = types.StringValue(idp.Name)
 	m.Type = types.StringValue(idp.Type)
 	m.HasClientSecret = types.BoolValue(idp.HasClientSecret)
-	if idp.Type == "email" {
+	if idp.Type != "oidc" {
 		m.Issuer, m.ClientID, m.ClientSecret = types.StringNull(), types.StringNull(), types.StringNull()
 		m.Scopes, m.GroupsClaim, m.RedirectURI = types.ListNull(types.StringType), types.StringNull(), types.StringNull()
 		return
@@ -155,7 +155,7 @@ func (r *identityProviderResource) Create(ctx context.Context, req resource.Crea
 		return
 	}
 	body := map[string]any{"name": plan.Name.ValueString(), "type": plan.Type.ValueString()}
-	if !plan.isEmail() {
+	if plan.isOIDC() {
 		body["issuer"] = plan.Issuer.ValueString()
 		body["client_id"] = plan.ClientID.ValueString()
 		body["client_secret"] = optString(plan.ClientSecret)
@@ -200,7 +200,7 @@ func (r *identityProviderResource) Update(ctx context.Context, req resource.Upda
 		return
 	}
 	body := map[string]any{"name": plan.Name.ValueString()}
-	if !plan.isEmail() {
+	if plan.isOIDC() {
 		body["issuer"] = plan.Issuer.ValueString()
 		body["client_id"] = plan.ClientID.ValueString()
 		body["scopes"] = nonEmpty(listStrings(ctx, plan.Scopes, &resp.Diagnostics))

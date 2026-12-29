@@ -39,10 +39,25 @@ output "wiki_live" {
 - `bypass_paths` (List of String) Paths that skip the login.
 - `created_at` (String) When the app was created (RFC 3339).
 - `enabled` (Boolean) Whether the app is enabled.
-- `identity_provider_id` (String) Identity provider for login apps, null for the built-in email login.
+- `hsts` (Boolean) Whether the edge adds Strict-Transport-Security to the app's responses that carry none.
+- `identity_provider_id` (String) First identity provider of a protected app, null for public apps and apps without access settings.
+- `identity_provider_ids` (List of String) All identity providers of a protected app, in sign-in page order (the first is identity_provider_id); empty for public apps.
+- `idp_groups` (Map of Set of String) Allowed groups at the app's identity providers other than the first, by identity provider id.
+- `idp_rules` (Attributes Map) Who may sign in through each identity provider, by identity provider id (ADR 0051); empty when the app uses the shared policy. (see [below for nested schema](#nestedatt--idp_rules))
 - `live` (Boolean) Whether the app serves traffic now.
 - `name` (String) App name.
 - `not_live_reason` (String) Why the app is not live (for example `needs a verified domain`), null when live.
 - `redirect_hostnames` (Set of String) Extra hostnames the edge redirects to the app's hostname.
 - `service_tokens` (Set of String) Service token ids allowed to reach the app.
 - `url` (String) https:// URL of the app.
+
+<a id="nestedatt--idp_rules"></a>
+### Nested Schema for `idp_rules`
+
+Read-Only:
+
+- `email_domains` (Set of String) Allowed email domains.
+- `emails` (Set of String) Allowed email addresses.
+- `everyone` (Boolean) Everyone who can sign in at this provider.
+- `groups` (Set of String) Allowed groups (roles for workspace members).
+- `subjects` (Set of String) Allowed exact subjects (sub).

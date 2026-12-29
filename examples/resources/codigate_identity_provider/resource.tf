@@ -11,6 +11,12 @@ resource "codigate_identity_provider" "email" {
   type = "email"
 }
 
+# The workspace's own members, signing in with their Codigate account and 2FA.
+resource "codigate_identity_provider" "members" {
+  name = "Workspace members"
+  type = "members"
+}
+
 output "okta_redirect_uri" {
   value = codigate_identity_provider.okta.redirect_uri
 }

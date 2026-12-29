@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -98,12 +99,13 @@ func (d *workspaceDataSource) Read(ctx context.Context, _ datasource.ReadRequest
 type agentDataSource struct{ dataSourceBase }
 
 type agentDataModel struct {
-	ID         types.String `tfsdk:"id"`
-	Name       types.String `tfsdk:"name"`
-	Connected  types.Bool   `tfsdk:"connected"`
-	Version    types.String `tfsdk:"version"`
-	LastSeenAt types.String `tfsdk:"last_seen_at"`
-	CreatedAt  types.String `tfsdk:"created_at"`
+	ID          types.String `tfsdk:"id"`
+	Name        types.String `tfsdk:"name"`
+	Connected   types.Bool   `tfsdk:"connected"`
+	Version     types.String `tfsdk:"version"`
+	LastSeenAt  types.String `tfsdk:"last_seen_at"`
+	AlertsMuted types.Bool   `tfsdk:"alerts_muted"`
+	CreatedAt   types.String `tfsdk:"created_at"`
 }
 
 func newAgentDataSource() datasource.DataSource { return &agentDataSource{} }
@@ -121,6 +123,7 @@ func (d *agentDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, 
 			"connected":    schema.BoolAttribute{Computed: true, Description: "Whether the agent is connected now."},
 			"version":      schema.StringAttribute{Computed: true, Description: "Agent version, once it has connected."},
 			"last_seen_at": schema.StringAttribute{Computed: true, Description: "Last connection (RFC 3339)."},
+			"alerts_muted": schema.BoolAttribute{Computed: true, Description: "Whether the alerts about this agent staying away are muted."},
 			"created_at":   schema.StringAttribute{Computed: true, Description: "Creation time (RFC 3339)."},
 		},
 	}
@@ -180,7 +183,7 @@ func (d *agentDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &agentDataModel{
 		ID: types.StringValue(a.ID), Name: types.StringValue(a.Name), Connected: types.BoolValue(a.Connected),
-		Version: strPtrValue(a.Version), LastSeenAt: strPtrValue(a.LastSeenAt), CreatedAt: strPtrValue(a.CreatedAt),
+		Version: strPtrValue(a.Version), LastSeenAt: strPtrValue(a.LastSeenAt), AlertsMuted: types.BoolValue(a.AlertsMuted), CreatedAt: strPtrValue(a.CreatedAt),
 	})...)
 }
 
@@ -195,6 +198,9 @@ type appDataModel struct {
 	AgentID       types.String `tfsdk:"agent_id"`
 	Access        types.String `tfsdk:"access"`
 	IdpID         types.String `tfsdk:"identity_provider_id"`
+	IdpIDs        types.List   `tfsdk:"identity_provider_ids"`
+	IdpGroups     types.Map    `tfsdk:"idp_groups"`
+	IdpRules      types.Map    `tfsdk:"idp_rules"`
 	ServiceTokens types.Set    `tfsdk:"service_tokens"`
 	BypassPaths   types.List   `tfsdk:"bypass_paths"`
 	Redirects     types.Set    `tfsdk:"redirect_hostnames"`
@@ -203,6 +209,7 @@ type appDataModel struct {
 	NotLiveReason types.String `tfsdk:"not_live_reason"`
 	AgentOnline   types.Bool   `tfsdk:"agent_connected"`
 	AlertsMuted   types.Bool   `tfsdk:"alerts_muted"`
+	HSTS          types.Bool   `tfsdk:"hsts"`
 	CreatedAt     types.String `tfsdk:"created_at"`
 	URL           types.String `tfsdk:"url"`
 }
@@ -217,22 +224,36 @@ func (d *appDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, re
 	resp.Schema = schema.Schema{
 		Description: "Looks up an app by id or by hostname.",
 		Attributes: map[string]schema.Attribute{
-			"id":                   schema.StringAttribute{Optional: true, Computed: true, Description: "App id (app_...). Set id or hostname."},
-			"hostname":             schema.StringAttribute{Optional: true, Computed: true, Description: "Public hostname of the app."},
-			"name":                 schema.StringAttribute{Computed: true, Description: "App name."},
-			"agent_id":             schema.StringAttribute{Computed: true, Description: "Agent that serves the app."},
-			"access":               schema.StringAttribute{Computed: true, Description: "protected (sign-in required) or public."},
-			"identity_provider_id": schema.StringAttribute{Computed: true, Description: "Identity provider for login apps, null for the built-in email login."},
-			"service_tokens":       schema.SetAttribute{ElementType: types.StringType, Computed: true, Description: "Service token ids allowed to reach the app."},
-			"bypass_paths":         schema.ListAttribute{ElementType: types.StringType, Computed: true, Description: "Paths that skip the login."},
-			"redirect_hostnames":   schema.SetAttribute{ElementType: types.StringType, Computed: true, Description: "Extra hostnames the edge redirects to the app's hostname."},
-			"enabled":              schema.BoolAttribute{Computed: true, Description: "Whether the app is enabled."},
-			"live":                 schema.BoolAttribute{Computed: true, Description: "Whether the app serves traffic now."},
-			"not_live_reason":      schema.StringAttribute{Computed: true, Description: "Why the app is not live (for example `needs a verified domain`), null when live."},
-			"agent_connected":      schema.BoolAttribute{Computed: true, Description: "Whether the app's agent is connected now."},
-			"alerts_muted":         schema.BoolAttribute{Computed: true, Description: "Whether the app's traffic alerts are muted."},
-			"created_at":           schema.StringAttribute{Computed: true, Description: "When the app was created (RFC 3339)."},
-			"url":                  schema.StringAttribute{Computed: true, Description: "https:// URL of the app."},
+			"id":                    schema.StringAttribute{Optional: true, Computed: true, Description: "App id (app_...). Set id or hostname."},
+			"hostname":              schema.StringAttribute{Optional: true, Computed: true, Description: "Public hostname of the app."},
+			"name":                  schema.StringAttribute{Computed: true, Description: "App name."},
+			"agent_id":              schema.StringAttribute{Computed: true, Description: "Agent that serves the app."},
+			"access":                schema.StringAttribute{Computed: true, Description: "protected (sign-in required) or public."},
+			"identity_provider_id":  schema.StringAttribute{Computed: true, Description: "First identity provider of a protected app, null for public apps and apps without access settings."},
+			"identity_provider_ids": schema.ListAttribute{ElementType: types.StringType, Computed: true, Description: "All identity providers of a protected app, in sign-in page order (the first is identity_provider_id); empty for public apps."},
+			"idp_groups":            schema.MapAttribute{ElementType: types.SetType{ElemType: types.StringType}, Computed: true, Description: "Allowed groups at the app's identity providers other than the first, by identity provider id."},
+			"idp_rules": schema.MapNestedAttribute{
+				Computed:    true,
+				Description: "Who may sign in through each identity provider, by identity provider id (ADR 0051); empty when the app uses the shared policy.",
+				NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
+					"everyone":      schema.BoolAttribute{Computed: true, Description: "Everyone who can sign in at this provider."},
+					"emails":        schema.SetAttribute{ElementType: types.StringType, Computed: true, Description: "Allowed email addresses."},
+					"email_domains": schema.SetAttribute{ElementType: types.StringType, Computed: true, Description: "Allowed email domains."},
+					"groups":        schema.SetAttribute{ElementType: types.StringType, Computed: true, Description: "Allowed groups (roles for workspace members)."},
+					"subjects":      schema.SetAttribute{ElementType: types.StringType, Computed: true, Description: "Allowed exact subjects (sub)."},
+				}},
+			},
+			"service_tokens":     schema.SetAttribute{ElementType: types.StringType, Computed: true, Description: "Service token ids allowed to reach the app."},
+			"bypass_paths":       schema.ListAttribute{ElementType: types.StringType, Computed: true, Description: "Paths that skip the login."},
+			"redirect_hostnames": schema.SetAttribute{ElementType: types.StringType, Computed: true, Description: "Extra hostnames the edge redirects to the app's hostname."},
+			"enabled":            schema.BoolAttribute{Computed: true, Description: "Whether the app is enabled."},
+			"live":               schema.BoolAttribute{Computed: true, Description: "Whether the app serves traffic now."},
+			"not_live_reason":    schema.StringAttribute{Computed: true, Description: "Why the app is not live (for example `needs a verified domain`), null when live."},
+			"agent_connected":    schema.BoolAttribute{Computed: true, Description: "Whether the app's agent is connected now."},
+			"alerts_muted":       schema.BoolAttribute{Computed: true, Description: "Whether the app's traffic alerts are muted."},
+			"hsts":               schema.BoolAttribute{Computed: true, Description: "Whether the edge adds Strict-Transport-Security to the app's responses that carry none."},
+			"created_at":         schema.StringAttribute{Computed: true, Description: "When the app was created (RFC 3339)."},
+			"url":                schema.StringAttribute{Computed: true, Description: "https:// URL of the app."},
 		},
 	}
 }
@@ -265,10 +286,40 @@ func (d *appDataSource) Read(ctx context.Context, req datasource.ReadRequest, re
 	resp.Diagnostics.Append(resp.State.Set(ctx, &appDataModel{
 		ID: types.StringValue(a.ID), Hostname: types.StringValue(a.Hostname), Name: types.StringValue(a.Name),
 		AgentID: strPtrValue(a.AgentID), Access: types.StringValue(a.Access), IdpID: strPtrValue(a.IdpID),
+		IdpIDs: stringList(appIdpIDs(a)), IdpGroups: idpGroupsValue(types.MapValueMust(idpGroupsType, nil), policyIdpGroups(a)),
+		IdpRules:      idpRulesFull(a),
 		ServiceTokens: stringSet(a.ServiceTokens), BypassPaths: stringList(a.BypassPaths),
 		Redirects: stringSet(a.RedirectHostnames), Enabled: types.BoolValue(a.Enabled), Live: types.BoolValue(a.Live), NotLiveReason: strPtrValue(a.NotLiveReason),
-		AgentOnline: types.BoolValue(a.AgentConnected), AlertsMuted: types.BoolValue(a.AlertsMuted), CreatedAt: strPtrValue(a.CreatedAt), URL: types.StringValue("https://" + a.Hostname),
+		AgentOnline: types.BoolValue(a.AgentConnected), AlertsMuted: types.BoolValue(a.AlertsMuted), HSTS: types.BoolValue(a.HSTS), CreatedAt: strPtrValue(a.CreatedAt), URL: types.StringValue("https://" + a.Hostname),
 	})...)
+}
+
+func appIdpIDs(a *client.App) []string {
+	if len(a.IdpIDs) == 0 && a.IdpID != nil {
+		return []string{*a.IdpID}
+	}
+	return a.IdpIDs
+}
+
+func policyIdpGroups(a *client.App) client.IdpGroups {
+	if a.Policy == nil {
+		return nil
+	}
+	return a.Policy.IdpGroups
+}
+
+// idpRulesFull returns every rule of the app with false and empty sets kept, for the data source.
+func idpRulesFull(a *client.App) types.Map {
+	elems := map[string]attr.Value{}
+	if a.Policy != nil {
+		for id, r := range a.Policy.IdpRules {
+			elems[id] = types.ObjectValueMust(idpRuleAttrTypes, map[string]attr.Value{
+				"everyone": types.BoolValue(r.Everyone), "emails": stringSet(r.Emails), "email_domains": stringSet(r.EmailDomains),
+				"groups": stringSet(r.Groups), "subjects": stringSet(r.Subjects),
+			})
+		}
+	}
+	return types.MapValueMust(idpRuleType, elems)
 }
 
 // codigate_identity_provider
@@ -299,13 +350,13 @@ func (d *identityProviderDataSource) Schema(_ context.Context, _ datasource.Sche
 		Attributes: map[string]schema.Attribute{
 			"id":                schema.StringAttribute{Optional: true, Computed: true, Description: "Identity provider id (idp_...). Set id or name."},
 			"name":              schema.StringAttribute{Optional: true, Computed: true, Description: "Identity provider name. Must match exactly one identity provider."},
-			"type":              schema.StringAttribute{Computed: true, Description: "oidc or email."},
-			"issuer":            schema.StringAttribute{Computed: true, Description: "OIDC issuer URL (null for email)."},
-			"client_id":         schema.StringAttribute{Computed: true, Description: "OIDC client id (null for email)."},
+			"type":              schema.StringAttribute{Computed: true, Description: "oidc, email or members."},
+			"issuer":            schema.StringAttribute{Computed: true, Description: "OIDC issuer URL (null for email and members)."},
+			"client_id":         schema.StringAttribute{Computed: true, Description: "OIDC client id (null for email and members)."},
 			"scopes":            schema.ListAttribute{ElementType: types.StringType, Computed: true, Description: "Extra scopes requested besides openid, email and profile."},
-			"groups_claim":      schema.StringAttribute{Computed: true, Description: "ID token claim with the user's groups (null for email)."},
+			"groups_claim":      schema.StringAttribute{Computed: true, Description: "ID token claim with the user's groups (null for email and members)."},
 			"has_client_secret": schema.BoolAttribute{Computed: true, Description: "Whether a client secret is stored."},
-			"redirect_uri":      schema.StringAttribute{Computed: true, Description: "Redirect URI to register at the OIDC provider (null for email)."},
+			"redirect_uri":      schema.StringAttribute{Computed: true, Description: "Redirect URI to register at the OIDC provider (null for email and members)."},
 		},
 	}
 }
@@ -357,7 +408,7 @@ func (d *identityProviderDataSource) Read(ctx context.Context, req datasource.Re
 		Issuer:          types.StringNull(), ClientID: types.StringNull(), GroupsClaim: types.StringNull(), RedirectURI: types.StringNull(),
 		Scopes: types.ListNull(types.StringType),
 	}
-	if idp.Type != "email" {
+	if idp.Type == "oidc" {
 		m.Issuer, m.ClientID = types.StringValue(idp.Issuer), types.StringValue(idp.ClientID)
 		m.GroupsClaim, m.RedirectURI = types.StringValue(idp.GroupsClaim), types.StringValue(idp.RedirectURI)
 		m.Scopes = stringList(idp.Scopes)

@@ -35,6 +35,7 @@ output "agent_token" {
 
 ### Optional
 
+- `alerts_muted` (Boolean) Mute the alerts about this agent: one when it has been away for 5 minutes and one when it is back. For a machine that is often off. Defaults to false.
 - `rotate_trigger` (String) Change this value (for example a date) to rotate the agent token in place. The old token stops working immediately. After terraform import the first apply only records the configured value; it does not rotate.
 
 ### Read-Only

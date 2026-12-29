@@ -193,6 +193,71 @@ func TestAgentResource(t *testing.T) {
 	})
 }
 
+func TestAgentAlertsMuted(t *testing.T) {
+	api, p := fake(t)
+	agent := func(name, extra string) string {
+		return p + fmt.Sprintf("resource \"codigate_agent\" \"a\" {\n  name = %q\n%s\n}\n", name, extra)
+	}
+	var token string
+	sameToken := func(s *terraform.State) error {
+		got := s.RootModule().Resources["codigate_agent.a"].Primary.Attributes["token"]
+		if token == "" {
+			token = got
+		}
+		if got == "" || got != token {
+			return fmt.Errorf("the token changed")
+		}
+		return nil
+	}
+	muted := func(want string) resource.TestCheckFunc {
+		return resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttr("codigate_agent.a", "alerts_muted", want), sameToken)
+	}
+	patches := func(want int) resource.TestCheckFunc {
+		return func(*terraform.State) error {
+			n := 0
+			for _, r := range api.Requests() {
+				if strings.HasPrefix(r, "PATCH ") {
+					n++
+				}
+			}
+			if n != want {
+				return fmt.Errorf("%d PATCH requests, want %d", n, want)
+			}
+			return nil
+		}
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			// Muted from the start; the token survives the second request.
+			{Config: agent("laptop", "  alerts_muted = true"), Check: resource.ComposeAggregateTestCheckFunc(muted("true"), patches(1))},
+			{ResourceName: "codigate_agent.a", ImportState: true, ImportStateVerify: true, ImportStateVerifyIgnore: []string{"token"}},
+			// Name and mute go in one request.
+			{Config: agent("server", ""), Check: resource.ComposeAggregateTestCheckFunc(muted("false"), resource.TestCheckResourceAttr("codigate_agent.a", "name", "server"), patches(2))},
+			{Config: agent("server", "  alerts_muted = true"), Check: resource.ComposeAggregateTestCheckFunc(muted("true"), patches(3))},
+			{Config: agent("server", "  alerts_muted = true"), PlanOnly: true},
+		},
+	})
+}
+
+func TestUnmutedAgentSendsNothingAnOlderControlPlaneRefuses(t *testing.T) {
+	api, p := fake(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{{
+			Config: p + `resource "codigate_agent" "a" { name = "nas" }`,
+			Check: func(*terraform.State) error {
+				for _, r := range api.Requests() {
+					if strings.HasPrefix(r, "PATCH ") {
+						return fmt.Errorf("unexpected %s", r)
+					}
+				}
+				return nil
+			},
+		}},
+	})
+}
+
 func rotations(api *fakeapi.API) int {
 	n := 0
 	for _, r := range api.Requests() {
@@ -276,6 +341,49 @@ resource "codigate_service_token" "ci" {
 
 resource "codigate_agent" "a" { name = "home-lab" }
 `
+
+// An app configured off is switched off before it becomes public, on update and on create (round 6 #70).
+func TestPublicAppConfiguredOffIsNeverLive(t *testing.T) {
+	api, p := fake(t)
+	api.Preverified = []string{"acme.codigate.app"}
+	var last *terraform.State
+	x := func(body string) string {
+		return `
+resource "codigate_app" "x" {
+  name     = "X"
+  hostname = "x.acme.codigate.app"
+  agent_id = codigate_agent.a.id
+  ` + body + `
+}`
+	}
+	y := `
+resource "codigate_app" "y" {
+  name     = "Y"
+  hostname = "y.acme.codigate.app"
+  agent_id = codigate_agent.a.id
+  enabled  = false
+  access   = "public"
+}`
+	neverPublic := func(addrs ...string) resource.TestCheckFunc {
+		return func(s *terraform.State) error {
+			for _, addr := range addrs {
+				if id := idOf(s, addr); id == "" || api.WasPublicAndLive(id) {
+					return fmt.Errorf("%s (%s) was public and live during the apply", addr, id)
+				}
+			}
+			return nil
+		}
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: p + idpAndToken + x(`identity_provider_id = codigate_identity_provider.okta.id
+  policy = { everyone = true }`), Check: stateCapture(&last)},
+			{Config: p + idpAndToken + x(`enabled = false
+  access  = "public"`) + y, Check: neverPublic("codigate_app.x", "codigate_app.y")},
+		},
+	})
+}
 
 func TestAppResource(t *testing.T) {
 	api, p := fake(t)
@@ -363,6 +471,7 @@ data "codigate_agent" "byname" {
 					resource.TestCheckResourceAttr("data.codigate_app.wiki", "url", "https://wiki.acme.codigate.app"),
 					resource.TestCheckResourceAttrPair("data.codigate_agent.byname", "id", "codigate_agent.a", "id"),
 					resource.TestCheckResourceAttr("data.codigate_agent.byname", "connected", "false"),
+					resource.TestCheckResourceAttr("data.codigate_agent.byname", "alerts_muted", "false"),
 				),
 			},
 			{
@@ -460,6 +569,182 @@ resource "codigate_app" "x" {
 }`,
 			ExpectError: matches(`(?i)public`),
 		}},
+	})
+}
+
+func TestAppSeveralIdentityProviders(t *testing.T) {
+	_, p := fake(t)
+	idps := p + idpAndToken + `
+resource "codigate_identity_provider" "members" {
+  name = "Workspace members"
+  type = "members"
+}
+`
+	app := func(access string) string {
+		return idps + `
+resource "codigate_app" "wiki" {
+  name     = "Wiki"
+  hostname = "wiki.acme.codigate.app"
+  agent_id = codigate_agent.a.id
+` + access + `
+}`
+	}
+	multi := app(`
+  identity_provider_ids = [codigate_identity_provider.okta.id, codigate_identity_provider.members.id]
+  policy = {
+    groups     = ["engineering"]
+    emails     = ["ann@acme.com"]
+    idp_groups = { (codigate_identity_provider.members.id) = ["admin", "owner"] }
+  }`)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{
+				Config: multi + `
+data "codigate_app" "wiki" {
+  id         = codigate_app.wiki.id
+  depends_on = [codigate_app.wiki]
+}`,
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("codigate_identity_provider.members", "type", "members"),
+					resource.TestCheckNoResourceAttr("codigate_identity_provider.members", "issuer"),
+					resource.TestCheckResourceAttrPair("codigate_app.wiki", "identity_provider_id", "codigate_identity_provider.okta", "id"),
+					resource.TestCheckResourceAttr("codigate_app.wiki", "identity_provider_ids.#", "2"),
+					resource.TestCheckResourceAttrPair("codigate_app.wiki", "identity_provider_ids.0", "codigate_identity_provider.okta", "id"),
+					resource.TestCheckResourceAttrPair("codigate_app.wiki", "identity_provider_ids.1", "codigate_identity_provider.members", "id"),
+					resource.TestCheckResourceAttr("codigate_app.wiki", "policy.idp_groups.%", "1"),
+					resource.TestCheckResourceAttr("data.codigate_app.wiki", "identity_provider_ids.#", "2"),
+					resource.TestCheckResourceAttrPair("data.codigate_app.wiki", "identity_provider_ids.1", "codigate_identity_provider.members", "id"),
+					resource.TestCheckResourceAttr("data.codigate_app.wiki", "idp_groups.%", "1"),
+				),
+			},
+			{ResourceName: "codigate_app.wiki", ImportState: true, ImportStateVerify: true},
+			{
+				// Back to one provider through identity_provider_id: identity_provider_ids follows it.
+				Config: app(`
+  identity_provider_id = codigate_identity_provider.members.id
+  policy               = { groups = ["admin"] }`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("codigate_app.wiki", "identity_provider_ids.#", "1"),
+					resource.TestCheckResourceAttrPair("codigate_app.wiki", "identity_provider_ids.0", "codigate_identity_provider.members", "id"),
+					resource.TestCheckNoResourceAttr("codigate_app.wiki", "policy.idp_groups"),
+				),
+			},
+			{
+				Config: app(`
+  identity_provider_id  = codigate_identity_provider.members.id
+  identity_provider_ids = [codigate_identity_provider.members.id]
+  policy                = { everyone = true }`),
+				ExpectError: matches(`Set identity_provider_id or identity_provider_ids`),
+			},
+			{
+				Config: app(`
+  identity_provider_ids = ["idp_a", "idp_a"]
+  policy                = { everyone = true }`),
+				ExpectError: matches(`listed more than once`),
+			},
+			{
+				Config: app(`
+  identity_provider_ids = ["idp_a", "idp_b"]
+  policy                = { idp_groups = { idp_a = ["x"] } }`),
+				ExpectError: matches(`not one of identity_provider_ids after the first`),
+			},
+			{
+				Config: idps + `
+resource "codigate_identity_provider" "members2" {
+  name = "Members again"
+  type = "members"
+}`,
+				ExpectError: matches(`already has a workspace members provider`),
+			},
+		},
+	})
+}
+
+func TestAppIdpRules(t *testing.T) {
+	_, p := fake(t)
+	app := func(access string) string {
+		return p + idpAndToken + `
+resource "codigate_identity_provider" "members" {
+  name = "Workspace members"
+  type = "members"
+}
+
+resource "codigate_app" "wiki" {
+  name                  = "Wiki"
+  hostname              = "wiki.acme.codigate.app"
+  agent_id              = codigate_agent.a.id
+  identity_provider_ids = [codigate_identity_provider.okta.id, codigate_identity_provider.members.id]
+` + access + `
+}
+
+data "codigate_app" "wiki" {
+  id         = codigate_app.wiki.id
+  depends_on = [codigate_app.wiki]
+}`
+	}
+	res, rules := "codigate_app.wiki", "policy.idp_rules"
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{
+				Config: app(`
+  policy = {
+    idp_rules = {
+      (codigate_identity_provider.okta.id)    = { everyone = true }
+      (codigate_identity_provider.members.id) = { groups = ["owner", "admin"], subjects = ["user:12"] }
+    }
+  }`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(res, rules+".%", "2"),
+					resource.TestCheckResourceAttr(res, "policy.everyone", "false"),
+					resource.TestCheckNoResourceAttr(res, "policy.emails"),
+					resource.TestCheckResourceAttr("data.codigate_app.wiki", "idp_rules.%", "2"),
+				),
+			},
+			{ResourceName: res, ImportState: true, ImportStateVerify: true},
+			{
+				// Change one rule; the plan after apply must be empty (no drift from false/empty values).
+				Config: app(`
+  policy = {
+    idp_rules = {
+      (codigate_identity_provider.okta.id)    = { emails = ["ann@acme.com"], email_domains = ["acme.com"] }
+      (codigate_identity_provider.members.id) = { everyone = true }
+    }
+  }`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(res, rules+".%", "2"),
+					resource.TestCheckResourceAttr("data.codigate_app.wiki", "idp_rules.%", "2"),
+				),
+			},
+			{
+				// Back to the shared policy.
+				Config: app(`
+  policy = { everyone = true }`),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(res, rules),
+					resource.TestCheckResourceAttr("data.codigate_app.wiki", "idp_rules.%", "0"),
+				),
+			},
+			{
+				Config: app(`
+  policy = {
+    emails    = ["ann@acme.com"]
+    idp_rules = { (codigate_identity_provider.okta.id) = { everyone = true } }
+  }`),
+				ExpectError: matches(`Conflicts with idp_rules`),
+			},
+			{
+				Config: app(`
+  policy = { idp_rules = { idp_other = { everyone = true } } }`),
+				ExpectError: matches(`not one of the app's identity providers`),
+			},
+			{
+				Config: app(`
+  policy = { idp_rules = { (codigate_identity_provider.okta.id) = { everyone = false } } }`),
+				ExpectError: matches(`lets nobody in`),
+			},
+		},
 	})
 }
 
@@ -1419,6 +1704,63 @@ resource "codigate_app" "wiki" {
 				Check:  resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttr("codigate_app.wiki", "alerts_muted", "false"), muted(false)),
 			},
 		},
+	})
+}
+
+func TestAppHSTS(t *testing.T) {
+	api, p := fake(t)
+	app := func(extra string) string {
+		return p + `
+resource "codigate_agent" "a" { name = "laptop" }
+resource "codigate_app" "wiki" {
+  name     = "Wiki"
+  hostname = "wiki.acme.codigate.app"
+  agent_id = codigate_agent.a.id
+` + extra + `
+}
+data "codigate_app" "wiki" { id = codigate_app.wiki.id }`
+	}
+	inAPI := func(want bool) resource.TestCheckFunc {
+		return func(s *terraform.State) error {
+			a, ok := api.AppByHostname("wiki.acme.codigate.app")
+			if !ok || a.HSTS != want {
+				return fmt.Errorf("hsts in the API: %+v, want %v", a, want)
+			}
+			return nil
+		}
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{Config: app(""), Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttr("codigate_app.wiki", "hsts", "false"), inAPI(false))},
+			{Config: app("  hsts = true"), Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttr("codigate_app.wiki", "hsts", "true"), inAPI(true))},
+			{Config: app("  hsts = true"), Check: resource.TestCheckResourceAttr("data.codigate_app.wiki", "hsts", "true")},
+			{Config: app(""), Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttr("codigate_app.wiki", "hsts", "false"), inAPI(false))},
+		},
+	})
+}
+
+func TestAppCreatedWithHSTS(t *testing.T) {
+	api, p := fake(t)
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{{
+			Config: p + `
+resource "codigate_agent" "a" { name = "laptop" }
+resource "codigate_app" "wiki" {
+  name     = "Wiki"
+  hostname = "wiki.acme.codigate.app"
+  agent_id = codigate_agent.a.id
+  hsts     = true
+}`,
+			Check: resource.ComposeAggregateTestCheckFunc(resource.TestCheckResourceAttr("codigate_app.wiki", "hsts", "true"),
+				func(*terraform.State) error {
+					if a, ok := api.AppByHostname("wiki.acme.codigate.app"); !ok || !a.HSTS {
+						return fmt.Errorf("hsts not set in the API: %+v", a)
+					}
+					return nil
+				}),
+		}},
 	})
 }
 

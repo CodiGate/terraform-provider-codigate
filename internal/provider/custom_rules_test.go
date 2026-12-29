@@ -199,6 +199,10 @@ func TestCustomRulesValidation(t *testing.T) {
 		{"rate limit without number", rule("rate_limit", "", path), `Set rate_limit_per_minute`},
 		{"skip without parts", rule("skip", "skip = {}", path), `Nothing to skip`},
 		{"skip waf and rules", rule("skip", "skip = { waf = true, waf_rules = [942100] }", path), `not both`},
+		{"unknown bot class", rule("block", "", `{ field = "bot", op = "in", values = ["googlebot"] }`), `not a bot class`},
+		{"bot ignore_case", rule("block", "", `{ field = "bot", op = "in", values = ["verified"], ignore_case = true }`), `ignore_case does not go with bot`},
+		{"bot operator", rule("block", "", `{ field = "bot", op = "contains", values = ["ai"] }`), `bot takes the operators`},
+		{"skip on spoofable bot", rule("skip", "skip = { challenge = true }", `{ field = "bot", op = "in", values = ["verified", "ai_crawler"] }`), `can only use bot "verified"`},
 		{"duplicate names", rule("block", "", path) + rule("log", "", path), `Duplicate name`},
 		{"untrimmed name", `{ name = " r", action = "block", groups = [{ conditions = [` + path + `] }] },`, `leading or trailing spaces`},
 	} {
@@ -226,6 +230,41 @@ func TestCustomRulesPlanGate(t *testing.T) {
 					resource.TestCheckResourceAttr("codigate_app_custom_rules.x", "inactive", "false"),
 				),
 			},
+		},
+	})
+}
+
+// The bot field (P3-46, ADR 0059): block self-declared AI crawlers, let verified crawlers past the checks.
+func TestCustomRulesBotField(t *testing.T) {
+	_, p := fake(t)
+	bots := `
+    {
+      name   = "Block AI crawlers"
+      action = "block"
+      groups = [{ conditions = [{ field = "bot", op = "in", values = ["ai_crawler", "ai_assistant"] }] }]
+    },
+    {
+      name   = "Verified bots skip checks"
+      action = "skip"
+      skip   = { rate_limit = true, challenge = true }
+      groups = [{ conditions = [
+        { field = "bot", op = "equals", values = ["verified"] },
+        { field = "bot", op = "in", values = ["ai_crawler", "ai_assistant"], negate = true },
+      ] }]
+    },`
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: factories,
+		Steps: []resource.TestStep{
+			{
+				Config: customConfig(p, bots),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("codigate_app_custom_rules.x", "rules.#", "2"),
+					resource.TestCheckResourceAttr("codigate_app_custom_rules.x", "rules.0.groups.0.conditions.0.field", "bot"),
+					resource.TestCheckResourceAttr("codigate_app_custom_rules.x", "rules.0.groups.0.conditions.0.values.1", "ai_assistant"),
+					resource.TestCheckResourceAttr("codigate_app_custom_rules.x", "rules.1.groups.0.conditions.1.negate", "true"),
+				),
+			},
+			{Config: customConfig(p, bots), PlanOnly: true},
 		},
 	})
 }

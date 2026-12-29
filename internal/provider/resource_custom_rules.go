@@ -75,7 +75,7 @@ func (r *customRulesResource) Metadata(_ context.Context, req resource.MetadataR
 	resp.TypeName = req.ProviderTypeName + "_app_custom_rules"
 }
 
-var customFields = []string{"method", "path", "query", "query_param", "header", "cookie", "country", "ip", "asn"}
+var customFields = []string{"method", "path", "query", "query_param", "header", "cookie", "country", "ip", "asn", "bot"}
 
 func (r *customRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	boolOff := func(desc string) schema.BoolAttribute {
@@ -83,7 +83,7 @@ func (r *customRulesResource) Schema(_ context.Context, _ resource.SchemaRequest
 	}
 	resp.Schema = schema.Schema{
 		Description: "The firewall rules (custom rules) of one app: an ordered list of rules on method, path, query, headers, cookies, " +
-			"country, IP or network (AS number), each with an action. They run after the IP and country lists and the app's path rules " +
+			"country, IP, network (AS number) or bot class, each with an action. They run after the IP and country lists and the app's path rules " +
 			"(codigate_app_edge_rules), and before the rate limit, challenge, WAF and login; the first block, challenge, login or skip that " +
 			"matches decides. This resource owns the app's complete list: destroying it removes all rules. Business, Team and Internal plans; " +
 			"on other plans only an empty list is accepted, and rules kept from an earlier plan are listed as inactive. Import by app id or hostname.",
@@ -162,9 +162,11 @@ func (r *customRulesResource) Schema(_ context.Context, _ resource.SchemaRequest
 								Validators: []validator.List{listSize{client.MaxCustomConditions}},
 								NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 									"field": schema.StringAttribute{
-										Required:    true,
-										Description: "method, path, query (the whole query string), query_param, header, cookie, country, ip or asn.",
-										Validators:  []validator.String{oneOf(customFields...)},
+										Required: true,
+										Description: "method, path, query (the whole query string), query_param, header, cookie, country, ip, asn or bot. bot takes ai_crawler, " +
+											"ai_assistant (both read from the user agent, so a skip rule may not use them) and verified (a search or AI crawler from " +
+											"its operator's published addresses); the API accepts it once every edge runs the release that reads it.",
+										Validators: []validator.String{oneOf(customFields...)},
 									},
 									"name": schema.StringAttribute{
 										Optional:    true,
@@ -172,7 +174,7 @@ func (r *customRulesResource) Schema(_ context.Context, _ resource.SchemaRequest
 									},
 									"op": schema.StringAttribute{
 										Required: true,
-										Description: "equals, starts_with, ends_with, contains, regex (RE2), in or exists. method, country, ip and asn " +
+										Description: "equals, starts_with, ends_with, contains, regex (RE2), in or exists. method, country, ip, asn and bot " +
 											"take equals and in; query takes no in; path takes no exists.",
 										Validators: []validator.String{oneOf("equals", "starts_with", "ends_with", "contains", "regex", "in", "exists")},
 									},
@@ -227,6 +229,10 @@ func customValueMsg(field, op, v string) string {
 		if !asnRe.MatchString(v) {
 			return fmt.Sprintf("%q is not an AS number; write the digits only (13335, not AS13335).", v)
 		}
+	case "bot":
+		if !slices.Contains(client.CustomRuleBotClasses, v) {
+			return fmt.Sprintf("%q is not a bot class (ai_crawler, ai_assistant or verified, in lower case).", v)
+		}
 	case "ip":
 		return canonicalIP.check(v)
 	case "path":
@@ -279,10 +285,32 @@ func (r *customRulesResource) ValidateConfig(ctx context.Context, req resource.V
 				resp.Diagnostics.AddAttributeError(at.AtName("groups").AtListIndex(g).AtName("conditions"), "No conditions", "A group needs at least one condition.")
 			}
 			for c, cond := range group.Conditions {
-				validateCondition(ctx, at.AtName("groups").AtListIndex(g).AtName("conditions").AtListIndex(c), cond, &resp.Diagnostics)
+				cat := at.AtName("groups").AtListIndex(g).AtName("conditions").AtListIndex(c)
+				validateCondition(ctx, cat, cond, &resp.Diagnostics)
+				if rule.Action.ValueString() == "skip" && trustsBotUserAgent(ctx, cond) {
+					resp.Diagnostics.AddAttributeError(cat.AtName("values"), "Spoofable bot class",
+						"A skip rule can only use bot \"verified\": ai_crawler and ai_assistant read the user agent, which anyone can send.")
+				}
 			}
 		}
 	}
+}
+
+// trustsBotUserAgent reports a non-negated bot condition that a spoofed user agent could satisfy (ADR 0059).
+func trustsBotUserAgent(ctx context.Context, c customConditionModel) bool {
+	if c.Field.ValueString() != "bot" || c.Negate.ValueBool() || c.Values.IsUnknown() || c.Values.IsNull() {
+		return false
+	}
+	var values []string
+	if c.Values.ElementsAs(ctx, &values, true).HasError() {
+		return false
+	}
+	for _, v := range values {
+		if v != "verified" {
+			return true
+		}
+	}
+	return false
 }
 
 func validateCondition(ctx context.Context, at path.Path, c customConditionModel, diags *diag.Diagnostics) {
@@ -305,7 +333,7 @@ func validateCondition(ctx context.Context, at path.Path, c customConditionModel
 			diags.AddAttributeError(at.AtName("name"), "Not used", "name only goes with query_param, header and cookie.")
 		}
 	}
-	if c.IgnoreCase.ValueBool() && slices.Contains([]string{"method", "country", "ip", "asn", "path"}, field) {
+	if c.IgnoreCase.ValueBool() && slices.Contains([]string{"method", "country", "ip", "asn", "bot", "path"}, field) {
 		msg := fmt.Sprintf("ignore_case does not go with %s.", field)
 		if field == "path" {
 			msg = "Paths always match case-insensitively; leave ignore_case out."

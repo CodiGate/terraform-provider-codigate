@@ -44,11 +44,23 @@ type API struct {
 	logs     map[string]*logDest
 	branding client.Branding
 	alerts   alerts
+	// appDefaults are the defaults for new apps (P3-67), stored as sent.
+	appDefaults client.AppDefaults
+	// publicLive records apps that were ever public and live at once.
+	publicLive map[string]bool
 	// AlertsBlocked makes the workspace's plan refuse new alert channels, like the Free plan.
 	AlertsBlocked bool
 	// CustomRulesBlocked makes the plan refuse custom rules (only an empty list is accepted), like Starter.
 	CustomRulesBlocked bool
 	requests           []string
+	// PartnerToken is an admin partner token (cgm_, ADR 0058): /partner routes, and the workspace routes for a
+	// customer named in Codigate-Workspace (all customers share this fake's one workspace).
+	PartnerToken string
+	customers    map[string]*client.Customer
+	// WorkspaceHeaders are the Codigate-Workspace headers of requests so far.
+	WorkspaceHeaders []string
+	// Templates are the partner's templates (tpl_...) with the customer fields each asks for.
+	Templates map[string][]string
 }
 
 type alerts struct {
@@ -73,7 +85,7 @@ func New(adminToken, viewerToken string) *API {
 		AdminToken: adminToken, ViewerToken: viewerToken, AppDomain: "acme.codigate.app",
 		agents: map[string]*client.Agent{}, apps: map[string]*client.App{}, edge: map[string]client.EdgeRules{},
 		custom: map[string][]client.CustomRule{}, idps: map[string]*idp{}, domains: map[string]*client.Domain{}, tokens: map[string]*client.ServiceToken{},
-		logs: map[string]*logDest{}, branding: client.Branding{Allowed: true},
+		logs: map[string]*logDest{}, branding: client.Branding{Allowed: true}, customers: map[string]*client.Customer{},
 	}
 }
 
@@ -180,7 +192,40 @@ func (a *API) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	a.ifMatch = r.Header.Get("If-Match")
 	w.Header().Set("Content-Type", "application/json")
 	auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if h := r.Header.Get("Codigate-Workspace"); h != "" {
+		a.WorkspaceHeaders = append(a.WorkspaceHeaders, h)
+	}
+	partner := auth == a.PartnerToken && auth != ""
+	if strings.HasPrefix(r.URL.Path, "/api/v1/partner") {
+		var body map[string]any
+		if r.Method != http.MethodGet && r.Body != nil {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		if !partner {
+			writeError(w, &apiError{status: 401, msg: "The partner API takes a partner token."})
+			return
+		}
+		status, out, err := a.partnerRoute(r.Method, strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/v1/partner"), "/"), body)
+		switch {
+		case err != nil:
+			writeError(w, err)
+		case out == nil:
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(out)
+		}
+		return
+	}
 	switch {
+	case partner:
+		if h := r.Header.Get("Codigate-Workspace"); h == "" {
+			writeError(w, &apiError{status: 400, msg: "A partner token needs the header Codigate-Workspace: ws_..."})
+			return
+		} else if a.customers[h] == nil {
+			writeError(w, &apiError{status: 404, msg: "Workspace " + h + " is not one of your customers."})
+			return
+		}
 	case auth == a.AdminToken && auth != "":
 	case auth == a.ViewerToken && auth != "":
 		if r.Method != http.MethodGet {
@@ -270,6 +315,9 @@ func (a *API) route(method string, seg []string, b map[string]any) (int, any, *a
 			if id == "alerts" && method != "DELETE" {
 				return a.alertsRoute(method, b)
 			}
+			if id == "app-defaults" && method != "DELETE" {
+				return a.appDefaultsRoute(method, b)
+			}
 		case "GET agents", "PATCH agents", "DELETE agents":
 			ag, ok := a.agents[id]
 			if !ok {
@@ -279,11 +327,21 @@ func (a *API) route(method string, seg []string, b map[string]any) (int, any, *a
 			case "GET":
 				return 200, data(ag), nil
 			case "PATCH":
-				name, e := str(b, "name", true, 100)
-				if e != nil {
-					return 0, nil, e
+				muted, hasMuted := b["alerts_muted"]
+				if _, hasName := b["name"]; hasName || !hasMuted {
+					name, e := str(b, "name", true, 100)
+					if e != nil {
+						return 0, nil, e
+					}
+					ag.Name = name
 				}
-				ag.Name = name
+				if hasMuted {
+					on, isBool := muted.(bool)
+					if !isBool {
+						return 0, nil, invalid("alerts_muted", "The alerts muted field must be true or false.")
+					}
+					ag.AlertsMuted = on
+				}
 				return 200, data(ag), nil
 			}
 			for _, x := range a.apps {
@@ -320,7 +378,7 @@ func (a *API) route(method string, seg []string, b map[string]any) (int, any, *a
 				return a.saveIdp(p, b)
 			}
 			for _, x := range a.apps {
-				if x.IdpID != nil && *x.IdpID == id {
+				if slices.Contains(x.IdpIDs, id) || (x.IdpID != nil && *x.IdpID == id) {
 					return 0, nil, invalid("identity_provider", "Apps still log in with this identity provider.")
 				}
 			}
@@ -624,6 +682,13 @@ func (a *API) updateApp(x *client.App, b map[string]any) (int, any, *apiError) {
 		}
 		x.AlertsMuted = muted
 	}
+	if v, ok := b["hsts"]; ok {
+		on, isBool := v.(bool)
+		if !isBool {
+			return 0, nil, invalid("hsts", "The hsts field must be true or false.")
+		}
+		x.HSTS = on
+	}
 	redirects, e := a.redirects(b, x.ID, x.Hostname)
 	if e != nil {
 		return 0, nil, e
@@ -650,11 +715,31 @@ func (a *API) setAccess(x *client.App, b map[string]any) (int, any, *apiError) {
 		if !a.verifiedDomainCovers(x.Hostname) {
 			return 0, nil, invalid("access", "Public apps need a verified domain that covers "+x.Hostname+".")
 		}
-		x.Access, x.IdpID, x.Policy, x.ServiceTokens, x.BypassPaths = "public", nil, nil, []string{}, []string{}
+		x.Access, x.IdpID, x.IdpIDs, x.Policy, x.ServiceTokens, x.BypassPaths = "public", nil, []string{}, nil, []string{}, []string{}
 	case "protected":
 		idpID, _ := b["idp_id"].(string)
-		if _, ok := a.idps[idpID]; !ok {
-			return 0, nil, invalid("identity_provider", "Unknown identity provider.")
+		ids := []string{idpID}
+		if raw, ok := b["idp_ids"]; ok && raw != nil {
+			if _, isList := raw.([]any); !isList {
+				return 0, nil, invalid("idp_ids", "The idp ids field must be an array.")
+			}
+			ids = strs(b, "idp_ids")
+			if len(ids) < 1 || len(ids) > 10 {
+				return 0, nil, invalid("idp_ids", "The idp ids field must have between 1 and 10 items.")
+			}
+			if idpID != "" && idpID != ids[0] {
+				return 0, nil, invalid("idp_id", "The idp id must be the first of idp_ids.")
+			}
+		}
+		seen := map[string]bool{}
+		for _, id := range ids {
+			if _, ok := a.idps[id]; !ok {
+				return 0, nil, invalid("identity_provider", "Unknown identity provider.")
+			}
+			if seen[id] {
+				return 0, nil, invalid("idp_ids", "The idp ids field has a duplicate value.")
+			}
+			seen[id] = true
 		}
 		raw, _ := json.Marshal(b["policy"])
 		var pol client.Policy
@@ -662,14 +747,44 @@ func (a *API) setAccess(x *client.App, b map[string]any) (int, any, *apiError) {
 			return 0, nil, invalid("policy", "The policy field is required when access is protected.")
 		}
 		pol.Emails, pol.EmailDomains, pol.Groups = lowerSorted(pol.Emails), lowerSorted(pol.EmailDomains), uniqueSorted(pol.Groups)
-		if !pol.Everyone && len(pol.Emails)+len(pol.EmailDomains)+len(pol.Groups) == 0 {
+		otherGroups := 0
+		for id, groups := range pol.IdpGroups {
+			if !seen[id] || id == ids[0] {
+				return 0, nil, invalid("policy.idp_groups", "Groups can only name the app's other identity providers.")
+			}
+			pol.IdpGroups[id] = uniqueSorted(groups)
+			if len(pol.IdpGroups[id]) == 0 {
+				delete(pol.IdpGroups, id)
+			}
+			otherGroups += len(pol.IdpGroups[id])
+		}
+		ruleEntries := 0
+		if len(pol.IdpRules) > 0 {
+			if pol.Everyone || len(pol.Emails)+len(pol.EmailDomains)+len(pol.Groups)+len(pol.IdpGroups) > 0 {
+				return 0, nil, invalid("policy.idp_rules", "With idp_rules the rest of the policy must be empty.")
+			}
+			for id, r := range pol.IdpRules {
+				if !seen[id] {
+					return 0, nil, invalid("policy.idp_rules", "Rules can only name the app's identity providers.")
+				}
+				r.Emails, r.EmailDomains, r.Groups, r.Subjects = lowerSorted(r.Emails), lowerSorted(r.EmailDomains), uniqueSorted(r.Groups), uniqueSorted(r.Subjects)
+				n := len(r.Emails) + len(r.EmailDomains) + len(r.Groups) + len(r.Subjects)
+				if !r.Everyone && n == 0 {
+					return 0, nil, invalid("policy.idp_rules", "The rule for "+id+" lets nobody in.")
+				}
+				pol.IdpRules[id] = r
+				ruleEntries += n + 1
+			}
+		}
+		if !pol.Everyone && len(pol.Emails)+len(pol.EmailDomains)+len(pol.Groups)+otherGroups+ruleEntries == 0 {
 			return 0, nil, invalid("policy", "The policy lets nobody in.")
 		}
 		paths := uniqueSorted(strs(b, "bypass_paths"))
 		if len(paths) > 0 && !a.verifiedDomainCovers(x.Hostname) {
 			return 0, nil, invalid("access", "Bypass paths need a verified domain that covers "+x.Hostname+".")
 		}
-		x.Access, x.IdpID, x.Policy = "protected", &idpID, &pol
+		first := ids[0]
+		x.Access, x.IdpID, x.IdpIDs, x.Policy = "protected", &first, ids, &pol
 		if _, ok := b["service_tokens"]; ok {
 			ids := uniqueSorted(strs(b, "service_tokens"))
 			for _, id := range ids {
@@ -736,6 +851,12 @@ func (a *API) refreshApp(x *client.App) {
 		reason = "needs access settings"
 	}
 	x.Live = reason == ""
+	if x.Live && x.Access == "public" {
+		if a.publicLive == nil {
+			a.publicLive = map[string]bool{}
+		}
+		a.publicLive[x.ID] = true
+	}
 	x.NotLiveReason = nil
 	if reason != "" {
 		x.NotLiveReason = &reason
@@ -743,7 +864,11 @@ func (a *API) refreshApp(x *client.App) {
 }
 
 func (a *API) edgeView(appID string) client.EdgeRulesView {
-	r := a.edge[appID]
+	return client.EdgeRulesView{AppID: appID, Rules: presentRules(a.edge[appID]), AdvancedAllowed: true, Inactive: []string{}}
+}
+
+// presentRules fills the parts the API always returns, as the control plane's EdgeRules::present.
+func presentRules(r client.EdgeRules) client.EdgeRules {
 	for _, l := range []*[]string{&r.AllowIPs, &r.DenyIPs, &r.AllowCountries, &r.DenyCountries} {
 		if *l == nil {
 			*l = []string{}
@@ -769,7 +894,55 @@ func (a *API) edgeView(appID string) client.EdgeRulesView {
 	if r.ManagedRules == "" {
 		r.ManagedRules = "on"
 	}
-	return client.EdgeRulesView{AppID: appID, Rules: r, AdvancedAllowed: true, Inactive: []string{}}
+	return r
+}
+
+// appDefaultsRoute serves GET and PUT /workspace/app-defaults (P3-67).
+func (a *API) appDefaultsRoute(method string, b map[string]any) (int, any, *apiError) {
+	if method == "PUT" {
+		for k := range b {
+			if k != "access" && k != "edge_rules" {
+				return 0, nil, invalid("app_defaults", "Unknown fields: "+k+".")
+			}
+		}
+		var in client.AppDefaults
+		raw, _ := json.Marshal(b)
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return 0, nil, invalid("app_defaults", "Invalid app defaults.")
+		}
+		if in.Access != nil {
+			if len(in.Access.IdentityProviders) == 0 {
+				return 0, nil, invalid("access.identity_providers", "The access.identity_providers field is required.")
+			}
+			for _, id := range in.Access.IdentityProviders {
+				if _, ok := a.idps[id]; !ok {
+					return 0, nil, invalid("identity_provider", "Unknown identity provider.")
+				}
+			}
+			if in.Access.Policy == nil {
+				in.Access.Policy = &client.Policy{}
+			}
+		}
+		if in.EdgeRules != nil {
+			if e := normalizeEdgeRules(in.EdgeRules); e != nil {
+				return 0, nil, e
+			}
+		}
+		a.appDefaults = in
+	}
+	out := client.AppDefaults{Access: a.appDefaults.Access}
+	if a.appDefaults.EdgeRules != nil {
+		r := presentRules(*a.appDefaults.EdgeRules)
+		out.EdgeRules = &r
+	}
+	return 200, data(out), nil
+}
+
+// AppDefaults returns the stored defaults for new apps.
+func (a *API) AppDefaults() client.AppDefaults {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.appDefaults
 }
 
 func (a *API) saveIdp(p *idp, b map[string]any) (int, any, *apiError) {
@@ -779,8 +952,15 @@ func (a *API) saveIdp(p *idp, b map[string]any) (int, any, *apiError) {
 		if t, ok := b["type"].(string); ok && t != "" {
 			typ = t
 		}
-		if typ != "oidc" && typ != "email" {
+		if typ != "oidc" && typ != "email" && typ != "members" {
 			return 0, nil, invalid("type", "The selected type is invalid.")
+		}
+		if typ == "members" {
+			for _, q := range a.idps {
+				if q.Type == "members" {
+					return 0, nil, invalid("type", "The workspace already has a workspace members provider.")
+				}
+			}
 		}
 		p = &idp{IdentityProvider: client.IdentityProvider{Type: typ, Scopes: []string{}}}
 	}
@@ -1332,6 +1512,14 @@ func (a *API) setCustomRules(appID string, b map[string]any) (int, any, *apiErro
 						c.Values[k] = strings.ToUpper(strings.TrimSpace(v))
 					case "asn":
 						c.Values[k] = strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(v), "AS"), "as")
+					case "bot":
+						c.Values[k] = strings.ToLower(strings.TrimSpace(v))
+						if !slices.Contains(client.CustomRuleBotClasses, c.Values[k]) {
+							return 0, nil, invalid(key, "Not a bot class.")
+						}
+						if r.Action == "skip" && !c.Negate && c.Values[k] != "verified" {
+							return 0, nil, invalid(key, "A skip rule can only use bot verified.")
+						}
 					}
 				}
 				if c.Field == "path" {
@@ -1345,4 +1533,107 @@ func (a *API) setCustomRules(appID string, b map[string]any) (int, any, *apiErro
 	}
 	a.custom[appID] = in.Rules
 	return 200, data(a.customView(appID)), nil
+}
+
+// Customers lists the partner's customer workspaces (ADR 0058).
+func (a *API) Customers() []client.Customer {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := []client.Customer{}
+	for _, c := range sorted(a.customers, func(c *client.Customer) string { return c.Name }) {
+		out = append(out, *c)
+	}
+	return out
+}
+
+// AddCustomer adds a customer workspace behind Terraform's back.
+func (a *API) AddCustomer(name, plan string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	id := a.nextID("ws_")
+	a.customers[id] = &client.Customer{ID: id, Name: name, Slug: strings.ToLower(strings.ReplaceAll(name, " ", "-")), Plan: plan}
+	return id
+}
+
+func (a *API) partnerRoute(method, rest string, b map[string]any) (int, any, *apiError) {
+	plan := func(required bool) (string, *apiError) {
+		p, err := str(b, "plan", required, 32)
+		if err == nil && p != "" && p != "partner_basic" && p != "partner_compliance" && p != "business" {
+			return "", invalid("plan", "Choose one of: Partner Basic, Partner Compliance, Business.")
+		}
+		return p, err
+	}
+	if rest == "customers" {
+		switch method {
+		case "GET":
+			return 200, data(sorted(a.customers, func(c *client.Customer) string { return c.Name })), nil
+		case "POST":
+			name, err := str(b, "name", true, 100)
+			if err != nil {
+				return 0, nil, err
+			}
+			p, err := plan(true)
+			if err != nil {
+				return 0, nil, err
+			}
+			setup := map[string]any{"agent": nil, "agent_token": nil, "entra_admin_consent_url": nil, "invited": nil, "skipped": []string{}}
+			if t, _ := b["template"].(string); t != "" {
+				asks, ok := a.Templates[t]
+				if !ok {
+					return 0, nil, invalid("template", "Unknown template.")
+				}
+				for _, f := range asks {
+					if v, _ := b[f].(string); v == "" {
+						return 0, nil, invalid(f, "The template needs "+f+".")
+					}
+				}
+				setup["agent"], setup["agent_token"] = "agt_tpl", "cga_from_template"
+			}
+			if v, _ := b["contact_email"].(string); v != "" {
+				setup["invited"] = v
+			}
+			id := a.nextID("ws_")
+			a.customers[id] = &client.Customer{ID: id, Name: name, Slug: strings.ToLower(strings.ReplaceAll(name, " ", "-")), Plan: p}
+			return 201, map[string]any{"data": a.customers[id], "setup": setup}, nil
+		}
+	}
+	id, ok := strings.CutPrefix(rest, "customers/")
+	if !ok {
+		return 0, nil, notFound()
+	}
+	c := a.customers[id]
+	if c == nil {
+		return 0, nil, notFound()
+	}
+	switch method {
+	case "GET":
+		return 200, data(c), nil
+	case "PATCH":
+		if _, set := b["name"]; set {
+			name, err := str(b, "name", true, 100)
+			if err != nil {
+				return 0, nil, err
+			}
+			c.Name = name
+		}
+		p, err := plan(false)
+		if err != nil {
+			return 0, nil, err
+		}
+		if p != "" {
+			c.Plan = p
+		}
+		return 200, data(c), nil
+	case "DELETE":
+		delete(a.customers, id)
+		return 204, nil, nil
+	}
+	return 0, nil, notFound()
+}
+
+// WasPublicAndLive says whether the app was ever reachable without a login.
+func (a *API) WasPublicAndLive(id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.publicLive[id]
 }

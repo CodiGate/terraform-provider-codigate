@@ -32,6 +32,7 @@ output "home_lab_connected" {
 
 ### Read-Only
 
+- `alerts_muted` (Boolean) Whether the alerts about this agent staying away are muted.
 - `connected` (Boolean) Whether the agent is connected now.
 - `created_at` (String) Creation time (RFC 3339).
 - `last_seen_at` (String) Last connection (RFC 3339).

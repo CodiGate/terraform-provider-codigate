@@ -33,10 +33,10 @@ output "entra_redirect_uri" {
 
 ### Read-Only
 
-- `client_id` (String) OIDC client id (null for email).
-- `groups_claim` (String) ID token claim with the user's groups (null for email).
+- `client_id` (String) OIDC client id (null for email and members).
+- `groups_claim` (String) ID token claim with the user's groups (null for email and members).
 - `has_client_secret` (Boolean) Whether a client secret is stored.
-- `issuer` (String) OIDC issuer URL (null for email).
-- `redirect_uri` (String) Redirect URI to register at the OIDC provider (null for email).
+- `issuer` (String) OIDC issuer URL (null for email and members).
+- `redirect_uri` (String) Redirect URI to register at the OIDC provider (null for email and members).
 - `scopes` (List of String) Extra scopes requested besides openid, email and profile.
-- `type` (String) oidc or email.
+- `type` (String) oidc, email or members.

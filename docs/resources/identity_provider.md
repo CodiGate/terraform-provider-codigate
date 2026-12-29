@@ -3,12 +3,12 @@
 page_title: "codigate_identity_provider Resource - codigate"
 subcategory: ""
 description: |-
-  An identity provider that protected apps sign people in with: your own OIDC provider, or type email for one-time codes by email.
+  An identity provider that protected apps sign people in with: your own OIDC provider, type email for one-time codes by email, or type members for the workspace's own Codigate members (their dashboard login with 2FA; at most one per workspace).
 ---
 
 # codigate_identity_provider (Resource)
 
-An identity provider that protected apps sign people in with: your own OIDC provider, or type email for one-time codes by email.
+An identity provider that protected apps sign people in with: your own OIDC provider, type email for one-time codes by email, or type members for the workspace's own Codigate members (their dashboard login with 2FA; at most one per workspace).
 
 ## Example Usage
 
@@ -24,6 +24,12 @@ resource "codigate_identity_provider" "okta" {
 resource "codigate_identity_provider" "email" {
   name = "Email code"
   type = "email"
+}
+
+# The workspace's own members, signing in with their Codigate account and 2FA.
+resource "codigate_identity_provider" "members" {
+  name = "Workspace members"
+  type = "members"
 }
 
 output "okta_redirect_uri" {
@@ -45,13 +51,13 @@ output "okta_redirect_uri" {
 - `groups_claim` (String) ID token claim with the user's groups. Defaults to groups for oidc.
 - `issuer` (String) OIDC issuer URL (https, no query or fragment). Required for oidc.
 - `scopes` (List of String) Extra scopes to request besides openid, email and profile (at most 20).
-- `type` (String) oidc (default) or email. Changing it replaces the identity provider.
+- `type` (String) oidc (default), email or members. Changing it replaces the identity provider.
 
 ### Read-Only
 
 - `has_client_secret` (Boolean) Whether a client secret is stored.
 - `id` (String) Identity provider id.
-- `redirect_uri` (String) Redirect URI to register at the OIDC provider (null for email).
+- `redirect_uri` (String) Redirect URI to register at the OIDC provider (null for email and members).
 
 ## Import
 

@@ -29,6 +29,19 @@ resource "codigate_app" "wiki" {
   bypass_paths      = ["/health"]
 }
 
+# Staff sign in with Okta (group engineering), workspace members with the admin
+# or owner role through Codigate; the sign-in page lists them in this order.
+resource "codigate_app" "grafana" {
+  name                  = "Grafana"
+  hostname              = "grafana.example.com"
+  agent_id              = codigate_agent.home.id
+  identity_provider_ids = [codigate_identity_provider.okta.id, codigate_identity_provider.members.id]
+  policy = {
+    groups     = ["engineering"]
+    idp_groups = { (codigate_identity_provider.members.id) = ["admin", "owner"] }
+  }
+}
+
 resource "codigate_app" "status" {
   name     = "Status page"
   hostname = "status.example.com"
@@ -58,11 +71,13 @@ resource "codigate_app" "site" {
 
 ### Optional
 
-- `access` (String) protected (sign-in through identity_provider_id and policy) or public (no sign-in; paid plans with a verified custom domain). Defaults to protected.
+- `access` (String) protected (sign-in through identity_provider_id or identity_provider_ids, and policy) or public (no sign-in; paid plans with a verified custom domain). Defaults to protected.
 - `alerts_muted` (Boolean) Mute this app's traffic alerts (5xx share and no traffic; see `codigate_workspace_alerts`). Origin health alerts are not affected. Defaults to false.
 - `bypass_paths` (Set of String) Path prefixes served without sign-in, for example /healthz (at most 20, protected access only; leave it out for none; paid plans with a verified custom domain covering the hostname).
 - `enabled` (Boolean) Whether the app serves traffic. Defaults to true.
-- `identity_provider_id` (String) Identity provider users sign in with. Required together with policy for protected access; an app without one is not live yet.
+- `hsts` (Boolean) The edge adds `Strict-Transport-Security: max-age=31536000` (this hostname only: no includeSubDomains, no preload) to the app's HTTPS responses that carry none; a header the app sends itself wins. Browsers then refuse plain HTTP for this name for a year, also after turning it off. Applied once every edge supports it. Defaults to false.
+- `identity_provider_id` (String) Identity provider users sign in with. Required together with policy for protected access; an app without one is not live yet. Set this or identity_provider_ids; with identity_provider_ids it is the first of the list.
+- `identity_provider_ids` (List of String) Identity providers users may sign in with, in the order the sign-in page lists them (1-10, no duplicates). Set this or identity_provider_id; with identity_provider_id it holds just that one. With more than one, the edge uses a live session at any of them or shows a picker.
 - `policy` (Attributes) Who may sign in. At least one rule must allow someone. (see [below for nested schema](#nestedatt--policy))
 - `redirect_hostnames` (Set of String) Extra hostnames the edge answers with a permanent redirect (308) to `hostname`, keeping path and query, for example www.example.com or an old domain (at most 10; leave it out for none). Each must be covered by a verified custom domain of the workspace and may not be the hostname or a redirect hostname of any app. The edge issues a certificate for it and applies the app's IP, country, path, rate-limit and ban rules, but never contacts the origin and asks for no sign-in.
 - `service_token_ids` (Set of String) Service tokens that may call the app without signing in (protected access only).
@@ -80,7 +95,20 @@ Optional:
 - `email_domains` (Set of String) Allowed email domains (lowercase), for example example.com.
 - `emails` (Set of String) Allowed email addresses (lowercase).
 - `everyone` (Boolean) Allow everyone who can sign in at the identity provider.
-- `groups` (Set of String) Allowed groups from the identity provider's groups claim (OIDC only).
+- `groups` (Set of String) Allowed groups from the groups claim of the first identity provider (OIDC and workspace members; for members the groups are the roles owner, admin and viewer).
+- `idp_groups` (Map of Set of String) Allowed groups at the other identity providers: a map from an identity provider id in identity_provider_ids (not the first) to group names. Emails and email domains count for every provider.
+- `idp_rules` (Attributes Map) One rule per identity provider (ADR 0051): a map from an identity provider id in identity_provider_ids (the first included) to who may sign in through it. A login is allowed when the rule of the provider it came from matches; a provider without a rule lets nobody in. With idp_rules, leave everyone, emails, email_domains, groups and idp_groups out. Needs a control plane with idp_rules switched on. (see [below for nested schema](#nestedatt--policy--idp_rules))
+
+<a id="nestedatt--policy--idp_rules"></a>
+### Nested Schema for `policy.idp_rules`
+
+Optional:
+
+- `email_domains` (Set of String) Allowed email domains (lowercase; OIDC and email codes), for example example.com.
+- `emails` (Set of String) Allowed email addresses (lowercase; OIDC and email codes).
+- `everyone` (Boolean) Allow everyone who can sign in at this identity provider (OIDC and workspace members).
+- `groups` (Set of String) Allowed groups from the provider's groups claim (OIDC), or roles owner, admin and viewer (workspace members).
+- `subjects` (Set of String) Allowed exact subjects (sub, 1-256 bytes), for example user:12 for one workspace member.
 
 ## Import
 

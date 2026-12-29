@@ -6,6 +6,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
@@ -26,6 +27,7 @@ type agentModel struct {
 	Name          types.String `tfsdk:"name"`
 	Token         types.String `tfsdk:"token"`
 	RotateTrigger types.String `tfsdk:"rotate_trigger"`
+	AlertsMuted   types.Bool   `tfsdk:"alerts_muted"`
 	CreatedAt     types.String `tfsdk:"created_at"`
 }
 
@@ -58,6 +60,12 @@ func (r *agentResource) Schema(_ context.Context, _ resource.SchemaRequest, resp
 			"rotate_trigger": schema.StringAttribute{
 				Optional:    true,
 				Description: "Change this value (for example a date) to rotate the agent token in place. The old token stops working immediately. After terraform import the first apply only records the configured value; it does not rotate.",
+			},
+			"alerts_muted": schema.BoolAttribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     booldefault.StaticBool(false),
+				Description: "Mute the alerts about this agent: one when it has been away for 5 minutes and one when it is back. For a machine that is often off. Defaults to false.",
 			},
 			"created_at": schema.StringAttribute{
 				Computed:      true,
@@ -96,6 +104,7 @@ func rotates(plan, state agentModel) bool {
 func (m *agentModel) fill(a *client.Agent) {
 	m.ID = types.StringValue(a.ID)
 	m.Name = types.StringValue(a.Name)
+	m.AlertsMuted = types.BoolValue(a.AlertsMuted)
 	m.CreatedAt = strPtrValue(a.CreatedAt)
 }
 
@@ -110,8 +119,19 @@ func (r *agentResource) Create(ctx context.Context, req resource.CreateRequest, 
 		apiError(&resp.Diagnostics, "create agent", err)
 		return
 	}
+	mute := plan.AlertsMuted.ValueBool()
 	plan.fill(a)
 	plan.Token = types.StringValue(token)
+	// Saved before the mute, so a failure there can't lose the agent and its token.
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || !mute {
+		return
+	}
+	if a, err = r.client.UpdateAgent(ctx, a.ID, map[string]any{"alerts_muted": true}); err != nil {
+		apiError(&resp.Diagnostics, "mute the agent's alerts", err)
+		return
+	}
+	plan.fill(a)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -142,9 +162,20 @@ func (r *agentResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		return
 	}
 	id := state.ID.ValueString()
-	a, err := r.client.Agent(ctx, id)
+	// Only what changed, so an unmuted agent never sends a field an older control plane doesn't know.
+	changes := map[string]any{}
 	if !plan.Name.Equal(state.Name) {
-		a, err = r.client.RenameAgent(ctx, id, plan.Name.ValueString())
+		changes["name"] = plan.Name.ValueString()
+	}
+	if !plan.AlertsMuted.Equal(state.AlertsMuted) {
+		changes["alerts_muted"] = plan.AlertsMuted.ValueBool()
+	}
+	var a *client.Agent
+	var err error
+	if len(changes) == 0 {
+		a, err = r.client.Agent(ctx, id)
+	} else {
+		a, err = r.client.UpdateAgent(ctx, id, changes)
 	}
 	if err != nil {
 		apiError(&resp.Diagnostics, "update agent", err)

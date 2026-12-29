@@ -3,12 +3,12 @@
 page_title: "codigate_app_custom_rules Resource - codigate"
 subcategory: ""
 description: |-
-  The firewall rules (custom rules) of one app: an ordered list of rules on method, path, query, headers, cookies, country, IP or network (AS number), each with an action. They run after the IP and country lists and the app's path rules (codigate_app_edge_rules), and before the rate limit, challenge, WAF and login; the first block, challenge, login or skip that matches decides. This resource owns the app's complete list: destroying it removes all rules. Business, Team and Internal plans; on other plans only an empty list is accepted, and rules kept from an earlier plan are listed as inactive. Import by app id or hostname.
+  The firewall rules (custom rules) of one app: an ordered list of rules on method, path, query, headers, cookies, country, IP, network (AS number) or bot class, each with an action. They run after the IP and country lists and the app's path rules (codigate_app_edge_rules), and before the rate limit, challenge, WAF and login; the first block, challenge, login or skip that matches decides. This resource owns the app's complete list: destroying it removes all rules. Business, Team and Internal plans; on other plans only an empty list is accepted, and rules kept from an earlier plan are listed as inactive. Import by app id or hostname.
 ---
 
 # codigate_app_custom_rules (Resource)
 
-The firewall rules (custom rules) of one app: an ordered list of rules on method, path, query, headers, cookies, country, IP or network (AS number), each with an action. They run after the IP and country lists and the app's path rules (codigate_app_edge_rules), and before the rate limit, challenge, WAF and login; the first block, challenge, login or skip that matches decides. This resource owns the app's complete list: destroying it removes all rules. Business, Team and Internal plans; on other plans only an empty list is accepted, and rules kept from an earlier plan are listed as inactive. Import by app id or hostname.
+The firewall rules (custom rules) of one app: an ordered list of rules on method, path, query, headers, cookies, country, IP, network (AS number) or bot class, each with an action. They run after the IP and country lists and the app's path rules (codigate_app_edge_rules), and before the rate limit, challenge, WAF and login; the first block, challenge, login or skip that matches decides. This resource owns the app's complete list: destroying it removes all rules. Business, Team and Internal plans; on other plans only an empty list is accepted, and rules kept from an earlier plan are listed as inactive. Import by app id or hostname.
 
 ## Example Usage
 
@@ -109,8 +109,8 @@ Required:
 
 Required:
 
-- `field` (String) method, path, query (the whole query string), query_param, header, cookie, country, ip or asn.
-- `op` (String) equals, starts_with, ends_with, contains, regex (RE2), in or exists. method, country, ip and asn take equals and in; query takes no in; path takes no exists.
+- `field` (String) method, path, query (the whole query string), query_param, header, cookie, country, ip, asn or bot. bot takes ai_crawler, ai_assistant (both read from the user agent, so a skip rule may not use them) and verified (a search or AI crawler from its operator's published addresses); the API accepts it once every edge runs the release that reads it.
+- `op` (String) equals, starts_with, ends_with, contains, regex (RE2), in or exists. method, country, ip, asn and bot take equals and in; query takes no in; path takes no exists.
 
 Optional:
 

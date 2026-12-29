@@ -67,6 +67,24 @@ func TestAppByHostname(t *testing.T) {
 	}
 }
 
+func TestPolicyIdpRules(t *testing.T) {
+	var p Policy
+	in := `{"everyone":false,"emails":[],"email_domains":[],"groups":[],"idp_rules":{"idp_a":{"everyone":true,"emails":[],"email_domains":[],"groups":[],"subjects":[]},"idp_m":{"everyone":false,"emails":[],"email_domains":[],"groups":["admin"],"subjects":["user:12"]}}}`
+	if err := json.Unmarshal([]byte(in), &p); err != nil {
+		t.Fatal(err)
+	}
+	if !p.IdpRules["idp_a"].Everyone || p.IdpRules["idp_m"].Subjects[0] != "user:12" {
+		t.Fatalf("got %+v", p.IdpRules)
+	}
+	if err := json.Unmarshal([]byte(`{"idp_rules":[]}`), &p); err != nil || p.IdpRules != nil {
+		t.Fatalf("empty array: %+v, %v", p.IdpRules, err)
+	}
+	out, _ := json.Marshal(Policy{IdpRules: IdpRules{"idp_m": {Groups: []string{"owner"}}}})
+	if !strings.Contains(string(out), `"idp_rules":{"idp_m":{"groups":["owner"]}}`) {
+		t.Fatalf("sent %s", out)
+	}
+}
+
 func TestUnexpectedResponse(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`<html>`))
