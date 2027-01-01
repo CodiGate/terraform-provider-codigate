@@ -109,8 +109,8 @@ Required:
 
 Required:
 
-- `field` (String) method, path, query (the whole query string), query_param, header, cookie, country, ip, asn or bot. bot takes ai_crawler, ai_assistant (both read from the user agent, so a skip rule may not use them) and verified (a search or AI crawler from its operator's published addresses); the API accepts it once every edge runs the release that reads it.
-- `op` (String) equals, starts_with, ends_with, contains, regex (RE2), in or exists. method, country, ip, asn and bot take equals and in; query takes no in; path takes no exists.
+- `field` (String) method, path, query (the whole query string), query_param, header, cookie, country, ip, asn, bot, reputation or ja4. bot takes ai_crawler, ai_assistant (both read from the user agent, so a skip rule may not use them) and verified (a search or AI crawler from its operator's published addresses); the API accepts it once every edge runs the release that reads it. reputation takes abuse (refused or banned on this app in the last 24 hours), hosting and tor; people use those networks too, so prefer challenge over block. ja4 takes the JA4 fingerprint of a TLS connection, such as t13d1516h2_8daaf6152771_e5627efa2ab1 (unknown over HTTP/3).
+- `op` (String) equals, starts_with, ends_with, contains, regex (RE2), in or exists. method, country, ip, asn, bot, reputation and ja4 take equals and in; query takes no in; path takes no exists.
 
 Optional:
 

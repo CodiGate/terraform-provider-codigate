@@ -538,10 +538,15 @@ var CustomRuleFieldOps = map[string][]string{
 	"ip":          {"equals", "in"},
 	"asn":         {"equals", "in"},
 	"bot":         {"equals", "in"},
+	"reputation":  {"equals", "in"},
+	"ja4":         {"equals", "in"},
 }
 
 // CustomRuleBotClasses are the values of the field "bot" (ADR 0059).
 var CustomRuleBotClasses = []string{"ai_crawler", "ai_assistant", "verified"}
+
+// CustomRuleReputations are the values of the field "reputation" (ADR 0067).
+var CustomRuleReputations = []string{"abuse", "hosting", "tor"}
 
 type CustomCondition struct {
 	Field      string   `json:"field"`
@@ -802,6 +807,64 @@ func (c *Client) SetAlerts(ctx context.Context, webhookURL, ntfyURL *string, tra
 		return nil, err
 	}
 	return &a, nil
+}
+
+// Protected paths of one app: its own login and signup pages (ADR 0065 to 0068).
+const (
+	MaxProtectedPaths  = 10
+	MaxProtectedValues = 10
+	MaxCheckFrom       = 5
+	MaxFailedStatuses  = 10
+	MaxFailedRedirects = 5
+)
+
+type ProtectAccount struct {
+	Field           string   `json:"field"`
+	PerHour         int64    `json:"per_hour"`
+	Apps            bool     `json:"apps"`
+	FailedStatuses  []int64  `json:"failed_statuses"`
+	FailedRedirects []string `json:"failed_redirects"`
+}
+
+type ProtectedPath struct {
+	ID        string          `json:"id,omitempty"`
+	Kind      string          `json:"kind"`
+	Mode      string          `json:"mode"`
+	Paths     []string        `json:"paths"`
+	PerMinute int64           `json:"per_minute"`
+	PerHour   int64           `json:"per_hour"`
+	Alert     bool            `json:"alert"`
+	Check     string          `json:"check"`
+	CheckFrom []string        `json:"check_from,omitempty"`
+	Account   *ProtectAccount `json:"account,omitempty"`
+}
+
+type ProtectedPathsView struct {
+	AppID          string          `json:"app_id"`
+	ProtectedPaths []ProtectedPath `json:"protected_paths"`
+	Allowed        bool            `json:"allowed"`
+	Inactive       bool            `json:"inactive"`
+	ETag           string          `json:"etag"`
+}
+
+func (c *Client) ProtectedPaths(ctx context.Context, appID string) (*ProtectedPathsView, error) {
+	return get[ProtectedPathsView](ctx, c, p("/apps/%s/protected-paths", appID))
+}
+
+// SetProtectedPaths replaces the app's list. With etag set, the API refuses (412) when it changed since.
+func (c *Client) SetProtectedPaths(ctx context.Context, appID string, list []ProtectedPath, etag string) (*ProtectedPathsView, error) {
+	if list == nil {
+		list = []ProtectedPath{}
+	}
+	var h map[string]string
+	if etag != "" {
+		h = map[string]string{"If-Match": etag}
+	}
+	var e envelope[ProtectedPathsView]
+	if err := c.DoWith(ctx, http.MethodPut, p("/apps/%s/protected-paths", appID), h, map[string]any{"protected_paths": list}, &e); err != nil {
+		return nil, err
+	}
+	return &e.Data, nil
 }
 
 // Customer is a customer workspace of an MSP partner (partner API, ADR 0058).

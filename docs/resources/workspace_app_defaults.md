@@ -81,14 +81,14 @@ Optional:
 
 Required:
 
-- `mode` (String) on (always) or auto (when an IP sends more than auto_per_minute requests).
+- `mode` (String) auto (recommended: only while the app gets more than auto_per_minute requests a minute on one edge), suspicious (only visitors with a warning sign: Tor, a hosting network, or refused on this app in the last 24 hours) or on (always). Use on only during an attack: search engines, link previews, mobile apps, webhooks and scripts without a service token get a 403.
 
 Optional:
 
-- `auto_per_minute` (Number) Requests per minute that turn the challenge on (mode auto only, 10-1000000).
+- `auto_per_minute` (Number) Requests per minute to the whole app on one edge that turn the challenge on (required for mode auto, 10-1000000).
 - `cookie_minutes` (Number) How long a solved challenge lasts (5-1440 minutes). Defaults to 30.
 - `difficulty` (String) low, medium or high. Defaults to medium.
-- `skip_paths` (Set of String) Path prefixes where no challenge is shown, for example /api/ or /webhooks/ (lowercase, not /, at most 50). Other edge rules, the WAF and the app's access settings still apply there.
+- `skip_paths` (Set of String) Path prefixes where no challenge is shown, for example /api/ or /webhooks/ (lowercase, not /, at most 50). Bypass paths are not left out by themselves: list the ones that webhooks, mobile apps or scripts use. Other edge rules, the WAF and the app's access settings still apply there.
 
 
 <a id="nestedatt--edge_rules--path_rules"></a>

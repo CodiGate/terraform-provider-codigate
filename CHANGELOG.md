@@ -2,6 +2,13 @@
 
 Every release in [github.com/codigate/terraform-provider-codigate](https://github.com/codigate/terraform-provider-codigate/releases) is one commit with the section below as its message, and is published to the Terraform Registry as `codigate/codigate`.
 
+## 0.7.0
+
+- New resource `codigate_app_protected_paths` (ADR 0065 to 0068): the app's own login, signup and password reset pages and other forms, with limits per IP address (Starter and up) and per account (Team and up), `watch` or `enforce`, the browser check and `check_from`. An entry keeps its id as long as it keeps one of its paths. Needs a control plane with protected paths.
+- `codigate_app_custom_rules`: condition fields `reputation` (`abuse`, `hosting`, `tor`) and `ja4`, with `equals` and `in`. Until every edge has them, such rules are saved but paused.
+- `codigate_app_edge_rules`: `challenge.mode` takes `suspicious`: only visitors with a warning sign get the challenge.
+- Docs: `challenge.mode` says what `on` also stops (search engines, webhooks, mobile apps) and recommends `auto`; `auto_per_minute` counts the whole app on one edge, not one IP address, as the text said before.
+
 ## 0.6.0
 
 - `codigate_agent`: `alerts_muted` (default `false`, P3-86) mutes the alerts about this agent: one when it has been away for 5 minutes, one when it is back. If you muted an agent in the dashboard, set it here too, or the next apply turns its alerts on again. Data source `codigate_agent`: `alerts_muted`. Muting needs a control plane with P3-86; without it nothing extra is sent.

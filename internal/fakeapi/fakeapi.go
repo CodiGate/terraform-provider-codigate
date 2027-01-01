@@ -31,19 +31,21 @@ type API struct {
 	// before Terraform managed the workspace. Public apps and bypass paths need one, as in the real API.
 	Preverified []string
 
-	mu       sync.Mutex
-	seq      int
-	agents   map[string]*client.Agent
-	apps     map[string]*client.App
-	edge     map[string]client.EdgeRules
-	custom   map[string][]client.CustomRule
-	ifMatch  string
-	idps     map[string]*idp
-	domains  map[string]*client.Domain
-	tokens   map[string]*client.ServiceToken
-	logs     map[string]*logDest
-	branding client.Branding
-	alerts   alerts
+	mu         sync.Mutex
+	seq        int
+	agents     map[string]*client.Agent
+	apps       map[string]*client.App
+	edge       map[string]client.EdgeRules
+	custom     map[string][]client.CustomRule
+	protect    map[string][]client.ProtectedPath
+	protectSeq int
+	ifMatch    string
+	idps       map[string]*idp
+	domains    map[string]*client.Domain
+	tokens     map[string]*client.ServiceToken
+	logs       map[string]*logDest
+	branding   client.Branding
+	alerts     alerts
 	// appDefaults are the defaults for new apps (P3-67), stored as sent.
 	appDefaults client.AppDefaults
 	// publicLive records apps that were ever public and live at once.
@@ -84,7 +86,7 @@ func New(adminToken, viewerToken string) *API {
 	return &API{
 		AdminToken: adminToken, ViewerToken: viewerToken, AppDomain: "acme.codigate.app",
 		agents: map[string]*client.Agent{}, apps: map[string]*client.App{}, edge: map[string]client.EdgeRules{},
-		custom: map[string][]client.CustomRule{}, idps: map[string]*idp{}, domains: map[string]*client.Domain{}, tokens: map[string]*client.ServiceToken{},
+		custom: map[string][]client.CustomRule{}, protect: map[string][]client.ProtectedPath{}, idps: map[string]*idp{}, domains: map[string]*client.Domain{}, tokens: map[string]*client.ServiceToken{},
 		logs: map[string]*logDest{}, branding: client.Branding{Allowed: true}, customers: map[string]*client.Customer{},
 	}
 }
@@ -116,6 +118,7 @@ func (a *API) Remove(id string) {
 	delete(a.apps, id)
 	delete(a.edge, id)
 	delete(a.custom, id)
+	delete(a.protect, id)
 	delete(a.idps, id)
 	delete(a.domains, id)
 	delete(a.tokens, id)
@@ -464,6 +467,14 @@ func (a *API) route(method string, seg []string, b map[string]any) (int, any, *a
 				return a.setCustomRules(id, b)
 			}
 			return 200, data(a.customView(id)), nil
+		case "GET apps/protected-paths", "PUT apps/protected-paths":
+			if _, ok := a.apps[id]; !ok {
+				return 0, nil, notFound()
+			}
+			if method == "PUT" {
+				return a.setProtected(id, b)
+			}
+			return 200, data(a.protectView(id)), nil
 		case "POST domains/verify":
 			d, ok := a.domains[id]
 			if !ok {
@@ -1636,4 +1647,67 @@ func (a *API) WasPublicAndLive(id string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.publicLive[id]
+}
+
+// SetProtectedPathsOutside replaces an app's protected paths behind Terraform's back.
+func (a *API) SetProtectedPathsOutside(appID string, list []client.ProtectedPath) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.protect[appID] = list
+}
+
+// ProtectedPathsFor returns the stored protected paths of an app.
+func (a *API) ProtectedPathsFor(appID string) []client.ProtectedPath {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.protect[appID]
+}
+
+func (a *API) protectView(appID string) client.ProtectedPathsView {
+	list := a.protect[appID]
+	if list == nil {
+		list = []client.ProtectedPath{}
+	}
+	raw, _ := json.Marshal(list)
+	return client.ProtectedPathsView{AppID: appID, ProtectedPaths: list, Allowed: true, ETag: fmt.Sprintf(`"%x"`, sha256.Sum256(raw))}
+}
+
+// setProtected mirrors the API where Terraform could see it: ids, one entry per path, and check_from
+// as other apps of the workspace.
+func (a *API) setProtected(appID string, b map[string]any) (int, any, *apiError) {
+	if a.ifMatch != "" && a.ifMatch != a.protectView(appID).ETag {
+		return 0, nil, &apiError{status: 412, msg: "The protected paths changed since you read them. Read them again and retry."}
+	}
+	raw, _ := json.Marshal(b)
+	var in struct {
+		List []client.ProtectedPath `json:"protected_paths"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return 0, nil, invalid("protected_paths", "Protected paths must be a list.")
+	}
+	ids, seen := map[string]bool{}, map[string]bool{}
+	for i := range in.List {
+		e := &in.List[i]
+		if e.ID == "" {
+			a.protectSeq++
+			e.ID = fmt.Sprintf("pp_%016d", a.protectSeq)
+		}
+		if ids[e.ID] {
+			return 0, nil, invalid("protected_paths", "Id "+e.ID+" is used twice.")
+		}
+		ids[e.ID] = true
+		for _, p := range e.Paths {
+			if seen[p] {
+				return 0, nil, invalid("protected_paths", p+" is in more than one entry.")
+			}
+			seen[p] = true
+		}
+		for _, from := range e.CheckFrom {
+			if _, ok := a.apps[from]; !ok || from == appID {
+				return 0, nil, invalid("protected_paths", "check_from takes the ids of other apps in this workspace.")
+			}
+		}
+	}
+	a.protect[appID] = in.List
+	return 200, data(a.protectView(appID)), nil
 }

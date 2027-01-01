@@ -75,7 +75,7 @@ func (r *customRulesResource) Metadata(_ context.Context, req resource.MetadataR
 	resp.TypeName = req.ProviderTypeName + "_app_custom_rules"
 }
 
-var customFields = []string{"method", "path", "query", "query_param", "header", "cookie", "country", "ip", "asn", "bot"}
+var customFields = []string{"method", "path", "query", "query_param", "header", "cookie", "country", "ip", "asn", "bot", "reputation", "ja4"}
 
 func (r *customRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	boolOff := func(desc string) schema.BoolAttribute {
@@ -163,9 +163,11 @@ func (r *customRulesResource) Schema(_ context.Context, _ resource.SchemaRequest
 								NestedObject: schema.NestedAttributeObject{Attributes: map[string]schema.Attribute{
 									"field": schema.StringAttribute{
 										Required: true,
-										Description: "method, path, query (the whole query string), query_param, header, cookie, country, ip, asn or bot. bot takes ai_crawler, " +
+										Description: "method, path, query (the whole query string), query_param, header, cookie, country, ip, asn, bot, reputation or ja4. bot takes ai_crawler, " +
 											"ai_assistant (both read from the user agent, so a skip rule may not use them) and verified (a search or AI crawler from " +
-											"its operator's published addresses); the API accepts it once every edge runs the release that reads it.",
+											"its operator's published addresses); the API accepts it once every edge runs the release that reads it. " +
+											"reputation takes abuse (refused or banned on this app in the last 24 hours), hosting and tor; people use those networks too, so prefer challenge over block. " +
+											"ja4 takes the JA4 fingerprint of a TLS connection, such as t13d1516h2_8daaf6152771_e5627efa2ab1 (unknown over HTTP/3).",
 										Validators: []validator.String{oneOf(customFields...)},
 									},
 									"name": schema.StringAttribute{
@@ -174,7 +176,7 @@ func (r *customRulesResource) Schema(_ context.Context, _ resource.SchemaRequest
 									},
 									"op": schema.StringAttribute{
 										Required: true,
-										Description: "equals, starts_with, ends_with, contains, regex (RE2), in or exists. method, country, ip, asn and bot " +
+										Description: "equals, starts_with, ends_with, contains, regex (RE2), in or exists. method, country, ip, asn, bot, reputation and ja4 " +
 											"take equals and in; query takes no in; path takes no exists.",
 										Validators: []validator.String{oneOf("equals", "starts_with", "ends_with", "contains", "regex", "in", "exists")},
 									},
@@ -207,6 +209,7 @@ func (r *customRulesResource) Schema(_ context.Context, _ resource.SchemaRequest
 
 var (
 	methodRe = regexp.MustCompile(`^[A-Z]{1,20}$`)
+	ja4Re    = regexp.MustCompile(`^t[0-9s][0-9][di][0-9]{4}[0-9a-z]{2}_[0-9a-f]{12}_[0-9a-f]{12}$`)
 	asnRe    = regexp.MustCompile(`^[1-9][0-9]{0,9}$`)
 	tokenRe  = regexp.MustCompile("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
 )
@@ -232,6 +235,14 @@ func customValueMsg(field, op, v string) string {
 	case "bot":
 		if !slices.Contains(client.CustomRuleBotClasses, v) {
 			return fmt.Sprintf("%q is not a bot class (ai_crawler, ai_assistant or verified, in lower case).", v)
+		}
+	case "reputation":
+		if !slices.Contains(client.CustomRuleReputations, v) {
+			return fmt.Sprintf("%q is not a warning sign (abuse, hosting or tor, in lower case).", v)
+		}
+	case "ja4":
+		if !ja4Re.MatchString(v) {
+			return fmt.Sprintf("%q is not a JA4 fingerprint, such as t13d1516h2_8daaf6152771_e5627efa2ab1.", v)
 		}
 	case "ip":
 		return canonicalIP.check(v)
@@ -333,7 +344,7 @@ func validateCondition(ctx context.Context, at path.Path, c customConditionModel
 			diags.AddAttributeError(at.AtName("name"), "Not used", "name only goes with query_param, header and cookie.")
 		}
 	}
-	if c.IgnoreCase.ValueBool() && slices.Contains([]string{"method", "country", "ip", "asn", "bot", "path"}, field) {
+	if c.IgnoreCase.ValueBool() && slices.Contains([]string{"method", "country", "ip", "asn", "bot", "reputation", "ja4", "path"}, field) {
 		msg := fmt.Sprintf("ignore_case does not go with %s.", field)
 		if field == "path" {
 			msg = "Paths always match case-insensitively; leave ignore_case out."

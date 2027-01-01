@@ -102,6 +102,7 @@ func (p *codigateProvider) Resources(context.Context) []func() resource.Resource
 		newAppResource,
 		newEdgeRulesResource,
 		newCustomRulesResource,
+		newProtectedPathsResource,
 		newIdentityProviderResource,
 		newDomainResource,
 		newServiceTokenResource,

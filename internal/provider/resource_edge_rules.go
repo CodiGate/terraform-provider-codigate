@@ -170,8 +170,9 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 				Description: "Browser challenge (proof of work) before the app.",
 				Attributes: map[string]schema.Attribute{
 					"mode": schema.StringAttribute{
-						Required: true, Description: "on (always) or auto (when an IP sends more than auto_per_minute requests).",
-						Validators: []validator.String{oneOf("on", "auto")},
+						Required: true, Description: "auto (recommended: only while the app gets more than auto_per_minute requests a minute on one edge), suspicious (only visitors with a warning sign: Tor, a hosting network, or refused on this app in the last 24 hours) or on (always). " +
+							"Use on only during an attack: search engines, link previews, mobile apps, webhooks and scripts without a service token get a 403.",
+						Validators: []validator.String{oneOf("on", "auto", "suspicious")},
 					},
 					"difficulty": schema.StringAttribute{
 						Optional: true, Computed: true, Default: stringdefault.StaticString("medium"),
@@ -184,12 +185,13 @@ func (r *edgeRulesResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 						Validators:  []validator.Int64{int64Between(5, 1440)},
 					},
 					"auto_per_minute": schema.Int64Attribute{
-						Optional: true, Description: "Requests per minute that turn the challenge on (mode auto only, 10-1000000).",
+						Optional: true, Description: "Requests per minute to the whole app on one edge that turn the challenge on (required for mode auto, 10-1000000).",
 						Validators: []validator.Int64{int64Between(10, 1000000)},
 					},
 					"skip_paths": schema.SetAttribute{
 						ElementType: types.StringType, Optional: true,
 						Description: "Path prefixes where no challenge is shown, for example /api/ or /webhooks/ (lowercase, not /, at most 50). " +
+							"Bypass paths are not left out by themselves: list the ones that webhooks, mobile apps or scripts use. " +
 							"Other edge rules, the WAF and the app's access settings still apply there.",
 						Validators: []validator.Set{scopePathSet, setSize{0, client.MaxChallengeSkipPath}},
 					},

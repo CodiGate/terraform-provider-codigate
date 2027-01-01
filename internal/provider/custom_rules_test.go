@@ -203,6 +203,9 @@ func TestCustomRulesValidation(t *testing.T) {
 		{"bot ignore_case", rule("block", "", `{ field = "bot", op = "in", values = ["verified"], ignore_case = true }`), `ignore_case does not go with bot`},
 		{"bot operator", rule("block", "", `{ field = "bot", op = "contains", values = ["ai"] }`), `bot takes the operators`},
 		{"skip on spoofable bot", rule("skip", "skip = { challenge = true }", `{ field = "bot", op = "in", values = ["verified", "ai_crawler"] }`), `can only use bot "verified"`},
+		{"unknown warning sign", rule("block", "", `{ field = "reputation", op = "in", values = ["vpn"] }`), `not a warning sign`},
+		{"ja4", rule("block", "", `{ field = "ja4", op = "equals", values = ["t13d"] }`), `not a JA4 fingerprint`},
+		{"ja4 ignore_case", rule("block", "", `{ field = "ja4", op = "equals", values = ["t13d1516h2_8daaf6152771_e5627efa2ab1"], ignore_case = true }`), `ignore_case does not go with ja4`},
 		{"duplicate names", rule("block", "", path) + rule("log", "", path), `Duplicate name`},
 		{"untrimmed name", `{ name = " r", action = "block", groups = [{ conditions = [` + path + `] }] },`, `leading or trailing spaces`},
 	} {
@@ -265,6 +268,19 @@ func TestCustomRulesBotField(t *testing.T) {
 				),
 			},
 			{Config: customConfig(p, bots), PlanOnly: true},
+			{
+				// The warning signs and the TLS fingerprint (ADR 0067).
+				Config: customConfig(p, `
+    {
+      name   = "Suspicious logins"
+      action = "challenge"
+      groups = [
+        { conditions = [{ field = "reputation", op = "in", values = ["tor", "abuse"] }] },
+        { conditions = [{ field = "ja4", op = "equals", values = ["t13d1516h2_8daaf6152771_e5627efa2ab1"] }] },
+      ]
+    },`),
+				Check: resource.TestCheckResourceAttr("codigate_app_custom_rules.x", "rules.0.groups.1.conditions.0.field", "ja4"),
+			},
 		},
 	})
 }
